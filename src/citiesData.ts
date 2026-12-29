@@ -598,3 +598,7 @@ export const STRATEGIC_CITIES: StrategicCity[] = [
     description: 'ASEAN diplomatic capital commanding Malacca and Sunda maritime straits.',
   },
 ];
+
+import { EXTENDED_REGIONAL_CITIES } from './extendedCitiesData';
+STRATEGIC_CITIES.push(...EXTENDED_REGIONAL_CITIES);
+

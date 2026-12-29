@@ -158,7 +158,7 @@ export async function fetchRealCitiesForCountry(
     const url =
       `https://nominatim.openstreetmap.org/search?` +
       `countrycodes=${encodeURIComponent(country.code.toLowerCase())}` +
-      `&featuretype=city&format=jsonv2&addressdetails=1&extratags=1&limit=14&accept-language=en`;
+      `&featuretype=city&format=jsonv2&addressdetails=1&extratags=1&limit=50&accept-language=en`;
 
     const res = await fetch(url, {
       signal: controller.signal,
@@ -254,6 +254,7 @@ export interface TerritoryCheckResult {
   countryCode: string | null;
   countryName: string | null;
   cityName?: string;
+  isSea?: boolean;
   verifiedBy: 'osm' | 'proximity';
   reason: string;
 }
@@ -313,11 +314,13 @@ export async function checkBuildTerritory(
 
         if (!cc) {
           return {
-            allowed: false,
-            countryCode: null,
-            countryName: 'International Waters',
+            allowed: true,
+            countryCode: userCode,
+            countryName: userCountry.name,
+            cityName: 'International Waters (Sea)',
+            isSea: true,
             verifiedBy: 'osm',
-            reason: 'Coordinates fall in open water or unclaimed territory. Place industry on sovereign or occupied land.',
+            reason: `Open sea coordinate authorized for ${userCountry.name} offshore platform / naval base construction.`,
           };
         }
 
@@ -388,11 +391,14 @@ export async function checkBuildTerritory(
     }
   }
 
+  // Offline fallback: also allow open sea / international waters construction anywhere
   return {
-    allowed: false,
-    countryCode: null,
-    countryName: null,
+    allowed: true,
+    countryCode: userCode,
+    countryName: userCountry.name,
+    cityName: 'Offshore Sector (Sea)',
+    isSea: true,
     verifiedBy: 'proximity',
-    reason: `Offline check: coordinate is far from ${userCountry.name} and occupied cities. Move closer or reconnect to verify borders.`,
+    reason: `Open sea / strategic sector authorized for ${userCountry.name} offshore construction.`,
   };
 }

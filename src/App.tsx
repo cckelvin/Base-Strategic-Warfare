@@ -28,7 +28,7 @@ import {
   Flag,
 } from 'lucide-react';
 import { COUNTRIES, CountryFlag } from './countries';
-import { MILITARY_BASES, getAllMilitaryBases, MilitaryBase, updateBaseGarrison, getUnitCategory } from './militaryBases';
+import { MILITARY_BASES, getAllMilitaryBases, MilitaryBase, updateBaseGarrison, saveConstructedBase, getUnitCategory } from './militaryBases';
 import BaseModal from './BaseModal';
 import UserInfoModal from './UserInfoModal';
 import SplashScreen from './SplashScreen';
@@ -93,6 +93,14 @@ import { UtcClockBadge } from './UtcClockBadge';
 import { ResourceUpdateModal } from './ResourceUpdateModal';
 import { checkForResourceUpdates, UpdateCheckResult } from './resourceUpdater';
 import { subscribeSwStatus } from './offlineCache';
+import {
+  NpcWorldState,
+  loadNpcWorldState,
+  saveNpcWorldState,
+  seedInitialNpcFacilities,
+  runNpcAutonomousTick,
+  makeWarPairKey,
+} from './npcWorldEngine';
 
 
 // Formats coordinates to DMS and Decimal string
@@ -126,6 +134,8 @@ export default function App() {
   const basesLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const defenseLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const interceptLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const citiesLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const npcWorldRef = useRef<NpcWorldState>(loadNpcWorldState());
   const structureHandlesRef = useRef<Map<string, { marker: L.Marker; signature: string }>>(new Map());
   const baseHandlesRef = useRef<Map<string, { marker: L.Marker; signature: string }>>(new Map());
   const aiStrikeTimersRef = useRef<number[]>([]);
@@ -835,14 +845,14 @@ export default function App() {
         : '#ef4444';
     return L.divIcon({
       className: 'military-base-marker-icon',
-      iconSize: [44, 48],
-      iconAnchor: [22, 24],
+      iconSize: [30, 32],
+      iconAnchor: [15, 16],
       html: `
-        <div class="relative w-11 h-12 flex flex-col items-center justify-between cursor-pointer military-base-pin" title="${base.name} (${base.countryName}) — ${integrity.condition}% • ${integrity.strength}/${integrity.maxStrength} STR">
-          <div class="self-end -mt-1 -mr-0.5 w-4 h-2.5 rounded-[2px] border border-black overflow-hidden shadow">
+        <div class="relative w-[30px] h-[32px] flex flex-col items-center justify-between cursor-pointer military-base-pin" title="${base.name} (${base.countryName}) — ${integrity.condition}% • ${integrity.strength}/${integrity.maxStrength} STR">
+          <div class="self-end -mt-1 -mr-1 w-3.5 h-2 rounded-[2px] border border-black overflow-hidden shadow">
             <img src="${base.flagUrl}" loading="lazy" decoding="async" class="w-full h-full object-cover" alt="" />
           </div>
-          <div style="width:32px;height:3.5px;background:rgba(9,9,11,0.9);border:1px solid #09090b;border-radius:2px;overflow:hidden;margin-bottom:2px;">
+          <div style="width:22px;height:2.5px;background:rgba(9,9,11,0.9);border:0.5px solid #09090b;border-radius:2px;overflow:hidden;margin-bottom:1px;">
             <div style="width:${integrity.condition}%;height:100%;background:${barColor};"></div>
           </div>
         </div>
@@ -932,6 +942,23 @@ export default function App() {
     const resizeTimeout = setTimeout(() => {
       map.invalidateSize();
     }, 300);
+
+    // Sync zoom-gated CSS classes so military units only show when zoomed in closely (zoom >= 6)
+    const syncZoomClasses = () => {
+      const el = mapContainerRef.current;
+      if (!el) return;
+      const z = map.getZoom();
+      el.classList.toggle('zoom-units-hidden', z < 6);
+      el.classList.toggle('zoom-units-visible', z >= 6);
+      el.classList.toggle('zoom-bases-hidden', z < 4);
+      el.classList.toggle('zoom-cities-hidden', z < 5);
+    };
+    syncZoomClasses();
+    map.on('zoomend', syncZoomClasses);
+
+    // Layer group for real cities & all 50 US states pins on the map
+    const citiesLayer = L.layerGroup().addTo(map);
+    citiesLayerGroupRef.current = citiesLayer;
 
     // Layer group for military facility radar domes (SAM, Drone Hive, ICBM, Orbital)
     const defenseLayer = L.layerGroup().addTo(map);
@@ -1128,6 +1155,82 @@ export default function App() {
 
     return () => clearInterval(interval);
   }, [showSplash]);
+
+  // Seed initial real-world facilities (industries, SAM domes, offshore sea platforms) for NPC nations once
+  useEffect(() => {
+    if (npcWorldRef.current.seeded) return;
+    const seededStructs = seedInitialNpcFacilities(
+      selectedCountryRef.current.code,
+      allBasesRef.current,
+      placedStructuresRef.current
+    );
+    if (seededStructs.length > 0) {
+      setPlacedStructures((prev) => {
+        const next = [...prev, ...seededStructs];
+        savePlacedStructures(next);
+        return next;
+      });
+    }
+    npcWorldRef.current = { ...npcWorldRef.current, seeded: true };
+    saveNpcWorldState(npcWorldRef.current);
+  }, [selectedCountry.code]);
+
+  // Autonomous NPC World Engine loop: NPCs build facilities, offshore rigs, new 3D bases, reinforce units & fight NPC-vs-NPC wars
+  useEffect(() => {
+    if (showSplash) return;
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      const result = runNpcAutonomousTick({
+        playerCountryCode: selectedCountryRef.current.code,
+        npcState: npcWorldRef.current,
+        allBases: allBasesRef.current,
+        baseIntegrityMap: baseIntegrityRef.current,
+        placedStructures: placedStructuresRef.current,
+        activeMissions: activeMissionsRef.current,
+        cities: knownCities,
+        diplomacyState: diplomacyStateRef.current,
+      });
+
+      npcWorldRef.current = result.nextNpcState;
+      saveNpcWorldState(result.nextNpcState);
+
+      if (result.newStructure) {
+        setPlacedStructures((prev) => {
+          const next = [...prev, result.newStructure!];
+          savePlacedStructures(next);
+          return next;
+        });
+      }
+      if (result.basesModified || result.newBase) {
+        setBasesVersion((v) => v + 1);
+      }
+      if (result.newMission) {
+        const updatedMissions = [...activeMissionsRef.current, result.newMission];
+        activeMissionsRef.current = updatedMissions;
+        saveActiveMissions(updatedMissions);
+        setActiveMissions(updatedMissions);
+      }
+      if (result.notification) {
+        setNotifications((n) => [
+          {
+            id: `npc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            category: 'military',
+            title: result.notification!.title,
+            summary: result.notification!.summary,
+            detail: result.notification!.detail,
+            timestamp: new Date().toISOString(),
+            timeAgo: 'Just now',
+            severity: result.notification!.severity,
+            source: 'GLOBAL INTELLIGENCE',
+            isRead: false,
+          },
+          ...n.slice(0, 59),
+        ]);
+      }
+    }, 20000);
+
+    return () => clearInterval(interval);
+  }, [showSplash, knownCities]);
 
   // Trade contract revenue payout tick (every 30s pays 50% of active peaceful trade profit/min)
   useEffect(() => {
@@ -1845,6 +1948,46 @@ export default function App() {
     });
   }, [allBases, baseIntegrityMap]);
 
+  // Render all real cities & all 50 US states directly on the Leaflet map
+  useEffect(() => {
+    const layer = citiesLayerGroupRef.current;
+    if (!layer || !mapInstanceRef.current) return;
+    layer.clearLayers();
+
+    const playerCode = selectedCountry.code.toUpperCase();
+    knownCities.forEach((city) => {
+      const isPlayerCity = city.countryCode.toUpperCase() === playerCode;
+      const isOccupied = occupiedCityIds.includes(city.id);
+      const dotColor = isPlayerCity ? '#38bdf8' : isOccupied ? '#f59e0b' : '#cbd5e1';
+      const labelColor = isPlayerCity ? '#bae6fd' : isOccupied ? '#fde68a' : '#e4e4e7';
+      const shortName = city.name.split(' (')[0];
+
+      const cityMarker = L.marker([city.lat, city.lng], {
+        icon: L.divIcon({
+          className: 'real-city-marker-icon',
+          iconSize: [12, 12],
+          iconAnchor: [6, 6],
+          html: `
+            <div style="position:relative;display:flex;align-items:center;cursor:pointer;" title="${city.name} — ${city.country}">
+              <span style="width:6px;height:6px;border-radius:9999px;background:${dotColor};border:1px solid #09090b;display:block;flex-shrink:0;box-shadow:0 0 4px rgba(0,0,0,0.85);"></span>
+              <span class="real-city-marker-label" style="margin-left:3px;font-family:monospace;font-size:9px;font-weight:700;color:${labelColor};white-space:nowrap;text-shadow:0 1px 3px #000,0 0 2px #000;">${shortName}</span>
+            </div>
+          `,
+        }),
+        zIndexOffset: 200,
+      }).addTo(layer);
+
+      cityMarker.on('click', (e: L.LeafletMouseEvent) => {
+        if (isPinpointActiveRef.current) {
+          L.DomEvent.stopPropagation(e);
+          pinCoordinateAtRef.current(e.latlng.lat, e.latlng.lng);
+          return;
+        }
+        setIsCitiesModalOpen(true);
+      });
+    });
+  }, [knownCities, selectedCountry.code, occupiedCityIds, mapInstance]);
+
   // Reconcile live constructed industries/buildings on the Leaflet satellite map
   useEffect(() => {
     const layer = structuresLayerGroupRef.current;
@@ -2045,15 +2188,17 @@ export default function App() {
 
         glowLine = L.polyline([lineStart, lineEnd], {
           color: lineStyle.glow,
-          weight: isStrike && !isReturning ? 6 : 4,
-          opacity: isReturning ? 0.16 : 0.24,
+          weight: isStrike && !isReturning ? 10 : 7,
+          opacity: isReturning ? 0.32 : 0.55,
+          lineCap: 'round',
         }).addTo(layer);
 
         coreLine = L.polyline([lineStart, lineEnd], {
           color: lineStyle.color,
-          weight: isStrike && !isReturning ? 3 : 2.5,
-          opacity: isReturning ? 0.72 : 0.95,
-          dashArray: isReturning ? '4, 8' : isStrike ? '8, 6' : '6, 8',
+          weight: isStrike && !isReturning ? 4.5 : 3.5,
+          opacity: isReturning ? 0.88 : 1.0,
+          dashArray: isReturning ? '6, 8' : isStrike ? '10, 6' : '8, 8',
+          lineCap: 'round',
         }).addTo(layer);
       }
 
@@ -2242,8 +2387,13 @@ export default function App() {
             if (m.status !== 'active' && m.status !== 'halted' && m.status !== 'fighting') return false;
             const mCode = m.countryCode.toUpperCase();
             if (mCode === ownerCode) return false;
-            if (ownerCode === playerCode && !dip.wars[mCode]) return false;
-            if (ownerCode !== playerCode && !(mCode === playerCode && dip.wars[ownerCode])) return false;
+            const isHostile =
+              ownerCode === playerCode
+                ? Boolean(dip.wars[mCode])
+                : mCode === playerCode
+                ? Boolean(dip.wars[ownerCode])
+                : Boolean(npcWorldRef.current.npcWars[makeWarPairKey(ownerCode, mCode)]);
+            if (!isHostile) return false;
             if (m.primaryCategory !== 'air' && m.primaryCategory !== 'missile') return false;
             return calculateHaversineDistanceKm(s.lat, s.lng, m.currentLat, m.currentLng) <= 500;
           });
@@ -2284,8 +2434,13 @@ export default function App() {
             if (m.status !== 'active' && m.status !== 'halted' && m.status !== 'fighting') return false;
             const mCode = m.countryCode.toUpperCase();
             if (mCode === ownerCode) return false;
-            if (ownerCode === playerCode && !dip.wars[mCode]) return false;
-            if (ownerCode !== playerCode && !(mCode === playerCode && dip.wars[ownerCode])) return false;
+            const isHostile =
+              ownerCode === playerCode
+                ? Boolean(dip.wars[mCode])
+                : mCode === playerCode
+                ? Boolean(dip.wars[ownerCode])
+                : Boolean(npcWorldRef.current.npcWars[makeWarPairKey(ownerCode, mCode)]);
+            if (!isHostile) return false;
             return calculateHaversineDistanceKm(s.lat, s.lng, m.currentLat, m.currentLng) <= 350;
           });
 
@@ -2325,8 +2480,13 @@ export default function App() {
             if (m.status !== 'active' && m.status !== 'halted' && m.status !== 'fighting') return false;
             const mCode = m.countryCode.toUpperCase();
             if (mCode === ownerCode) return false;
-            if (ownerCode === playerCode && !dip.wars[mCode]) return false;
-            if (ownerCode !== playerCode && !(mCode === playerCode && dip.wars[ownerCode])) return false;
+            const isHostile =
+              ownerCode === playerCode
+                ? Boolean(dip.wars[mCode])
+                : mCode === playerCode
+                ? Boolean(dip.wars[ownerCode])
+                : Boolean(npcWorldRef.current.npcWars[makeWarPairKey(ownerCode, mCode)]);
+            if (!isHostile) return false;
             return calculateHaversineDistanceKm(s.lat, s.lng, m.currentLat, m.currentLng) <= 600;
           });
 
@@ -2817,6 +2977,13 @@ export default function App() {
             });
             if (mapInstanceRef.current) {
               mapInstanceRef.current.flyTo([structure.lat, structure.lng], 8, { duration: 1.2 });
+            }
+          }}
+          onMilitaryBaseBuilt={(newBase) => {
+            saveConstructedBase(newBase);
+            setBasesVersion((v) => v + 1);
+            if (mapInstanceRef.current) {
+              mapInstanceRef.current.flyTo([newBase.lat, newBase.lng], 7, { duration: 1.2 });
             }
           }}
           onRepairStructure={(structureId, cost) => {

@@ -30,7 +30,7 @@ const MODEL_SPECS: Record<ModelKey, ModelSpec> = {
       obj.rotation.set(Math.PI / 2, Math.PI, 0);
     },
     tiltX: 0.32,
-    basePixelSize: 54,
+    basePixelSize: 20,
   },
   jet: {
     localUrl: '/models/jet.glb',
@@ -41,7 +41,7 @@ const MODEL_SPECS: Record<ModelKey, ModelSpec> = {
       obj.rotation.set(Math.PI / 2, Math.PI / 2, 0);
     },
     tiltX: 0.25,
-    basePixelSize: 58,
+    basePixelSize: 22,
   },
   militarybase: {
     localUrl: '/models/militarybase.glb',
@@ -52,7 +52,7 @@ const MODEL_SPECS: Record<ModelKey, ModelSpec> = {
       obj.rotation.set(Math.PI / 2, 0, 0);
     },
     tiltX: -0.45,
-    basePixelSize: 44,
+    basePixelSize: 22,
   },
   missile: {
     localUrl: '/models/missile.glb',
@@ -63,7 +63,7 @@ const MODEL_SPECS: Record<ModelKey, ModelSpec> = {
       obj.rotation.set(Math.PI / 2, -Math.PI / 2, 0);
     },
     tiltX: 0.22,
-    basePixelSize: 54,
+    basePixelSize: 18,
   },
   troop: {
     localUrl: '/models/troop.glb',
@@ -74,9 +74,13 @@ const MODEL_SPECS: Record<ModelKey, ModelSpec> = {
       obj.rotation.set(Math.PI / 2, 0, 0);
     },
     tiltX: -0.95,
-    basePixelSize: 44,
+    basePixelSize: 16,
   },
 };
+
+// Zoom visibility thresholds: keep map clean from orbit, reveal small crisp 3D units when zoomed in closely
+const UNIT_VISIBLE_ZOOM = 6;
+const BASE_VISIBLE_ZOOM = 4;
 
 function getMissionModelKey(category: ActiveMission['primaryCategory']): ModelKey {
   if (category === 'missile') return 'missile';
@@ -381,8 +385,11 @@ export default function Map3DOverlay({
       }
 
       const zoom = currentMap.getZoom();
-      // Zoom-aware scaling so bases & units stay crisp at global zoom AND imposing up close
-      const zoomScale = THREE.MathUtils.clamp(0.55 + (zoom - 2) * 0.17, 0.5, 1.85);
+      const showUnits = zoom >= UNIT_VISIBLE_ZOOM;
+      const showBases = zoom >= BASE_VISIBLE_ZOOM;
+      // Compact realistic scaling when zoomed in closely
+      const baseZoomScale = THREE.MathUtils.clamp(0.65 + (zoom - BASE_VISIBLE_ZOOM) * 0.14, 0.55, 1.35);
+      const unitZoomScale = THREE.MathUtils.clamp(0.75 + (zoom - UNIT_VISIBLE_ZOOM) * 0.18, 0.7, 1.55);
       const missions = missionsRef.current || [];
 
       // 1) Sync Military Base 3D Models (militarybase.glb)
@@ -393,8 +400,9 @@ export default function Map3DOverlay({
         activeBaseIds.add(b.id);
 
         const pt = currentMap.latLngToContainerPoint([b.lat, b.lng]);
-        // Cull off-screen bases for high FPS
-        const inView = pt.x >= -90 && pt.x <= curW + 90 && pt.y >= -90 && pt.y <= curH + 90;
+        // Cull off-screen bases or when zoomed far out
+        const inView =
+          showBases && pt.x >= -90 && pt.x <= curW + 90 && pt.y >= -90 && pt.y <= curH + 90;
 
         let entry = baseInstances.get(b.id);
         if (!entry && templates.militarybase) {
@@ -407,7 +415,7 @@ export default function Map3DOverlay({
         if (inView) {
           const sx = pt.x - curW / 2;
           const sy = curH / 2 - pt.y;
-          const scale = MODEL_SPECS.militarybase.basePixelSize * zoomScale;
+          const scale = MODEL_SPECS.militarybase.basePixelSize * baseZoomScale;
           entry.holder.position.set(sx, sy, 40);
           entry.holder.scale.setScalar(scale);
           // Subtle slow hover sheen so bases feel alive without spinning wildly
@@ -446,14 +454,19 @@ export default function Map3DOverlay({
         if (!entry) continue;
 
         const pt = currentMap.latLngToContainerPoint([m.currentLat, m.currentLng]);
-        const inView = pt.x >= -120 && pt.x <= curW + 120 && pt.y >= -120 && pt.y <= curH + 120;
+        // Only reveal small 3D military units when zoomed in closely (zoom >= UNIT_VISIBLE_ZOOM)
+        const inView =
+          showUnits && pt.x >= -90 && pt.x <= curW + 90 && pt.y >= -90 && pt.y <= curH + 90;
         entry.holder.visible = inView;
         if (!inView) continue;
 
         const sx = pt.x - curW / 2;
         const sy = curH / 2 - pt.y;
         const zLayer = key === 'missile' ? 220 : key === 'jet' ? 180 : 110;
-        const scale = MODEL_SPECS[key].basePixelSize * zoomScale * (key === 'jet' || key === 'missile' ? 1.05 : 1.0);
+        const scale =
+          MODEL_SPECS[key].basePixelSize *
+          unitZoomScale *
+          (key === 'jet' || key === 'missile' ? 1.05 : 1.0);
 
         entry.holder.position.set(sx, sy, zLayer);
         entry.holder.scale.setScalar(scale);

@@ -34,6 +34,7 @@ import {
   findNearestCity,
 } from './structuresStore';
 import { checkBuildTerritory } from './cityMapService';
+import type { MilitaryBase } from './militaryBases';
 
 export type { ConstructCategory };
 
@@ -518,6 +519,52 @@ export const CONSTRUCT_CATALOG: StructureItem[] = [
       'Active hardened silo housing hypersonic missiles. Automatically launches retaliatory counter-strikes against warring nations targeting your territory.',
     level: 3,
   },
+  {
+    id: 'mil-forward-base',
+    name: 'Forward Operating Military Base',
+    category: 'military',
+    cost: 180000000,
+    costFormatted: '$180,000,000',
+    buildTime: '45s',
+    iconName: 'ShieldAlert',
+    maxHp: 1400,
+    incomePerMin: 0,
+    defenseBonus: 550,
+    energyOutputMw: -80,
+    steelOutputTonsDay: 0,
+    productionLabel: 'Full playable HQ base',
+    benefits: [
+      { label: 'Command HQ', value: 'Deploy & Strike Enabled', type: 'special' },
+      { label: 'Starting Force', value: 'Jets, Tanks, Troops & SAMs', type: 'defense' },
+      { label: 'Placement', value: 'Any Land or Open Sea', type: 'special' },
+    ],
+    description:
+      'Constructs a fully functional, playable military base anywhere on land or open sea. Spawns a 3D bastion with garrisoned troops, fighters, tanks, air defense, and cruise missiles.',
+    level: 2,
+  },
+  {
+    id: 'mil-sea-base',
+    name: 'Offshore Naval & Air Sea Base',
+    category: 'military',
+    cost: 240000000,
+    costFormatted: '$240,000,000',
+    buildTime: '55s',
+    iconName: 'ShieldAlert',
+    maxHp: 1650,
+    incomePerMin: 4000000,
+    defenseBonus: 680,
+    energyOutputMw: 180,
+    steelOutputTonsDay: 0,
+    productionLabel: 'Floating sea citadel',
+    benefits: [
+      { label: 'Maritime Platform', value: 'Open Ocean Capable', type: 'special' },
+      { label: 'Starting Force', value: 'Carrier Jets, Missiles & SAMs', type: 'defense' },
+      { label: 'Power Gen', value: '+180 MW Offshore Grid', type: 'energy' },
+    ],
+    description:
+      'Floating modular mega-platform engineered for international waters or coastal deployment. Operates as a full military base for launching air and missile strikes.',
+    level: 3,
+  },
 ];
 
 interface ConstructModalProps {
@@ -531,6 +578,7 @@ interface ConstructModalProps {
   placedStructures: PlacedStructure[];
   onDeductMoney: (amount: number) => void;
   onStructureBuilt: (structure: PlacedStructure) => void;
+  onMilitaryBaseBuilt?: (base: MilitaryBase) => void;
   onRepairStructure?: (structureId: string, cost: number) => void;
   onDemolishStructure?: (structureId: string) => void;
   onFlyToCoord?: (lat: number, lng: number, zoom?: number) => void;
@@ -549,6 +597,7 @@ export default function ConstructModal({
   placedStructures,
   onDeductMoney,
   onStructureBuilt,
+  onMilitaryBaseBuilt,
   onRepairStructure,
   onDemolishStructure,
   onFlyToCoord,
@@ -660,6 +709,71 @@ export default function ConstructModal({
     }
 
     const nearestCity = findNearestCity(parsedCoord.lat, parsedCoord.lng, cities, 280);
+    const isSeaLocation = Boolean(territory.isSea);
+    const locationLabel = isSeaLocation
+      ? 'International Waters (Sea)'
+      : territory.cityName || nearestCity?.name;
+
+    // Special path: Constructing a real playable Military Base or Offshore Sea Base
+    if (item.id === 'mil-forward-base' || item.id === 'mil-sea-base') {
+      const baseId = `base-${userCountry.code.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const dmsStr = formatDecimalToDMS(parsedCoord.lat, parsedCoord.lng);
+      const isSeaBase = item.id === 'mil-sea-base';
+      const newBase: MilitaryBase = {
+        id: baseId,
+        name: isSeaBase
+          ? `${userCountry.name} Sea Citadel ${String(Date.now()).slice(-3)}`
+          : `${locationLabel || userCountry.name} Forward Base`,
+        codeName: isSeaBase ? 'MARITIME BASTION' : 'FOB-SENTINEL',
+        countryName: userCountry.name,
+        countryCode: userCountry.code.toUpperCase(),
+        flagUrl: userCountry.flagUrl,
+        lat: parsedCoord.lat,
+        lng: parsedCoord.lng,
+        dms: dmsStr,
+        status: 'Operational',
+        isCapital: false,
+        isConstructed: true,
+        region: locationLabel || 'Strategic Sector',
+        reports: [
+          {
+            id: `rep-${Date.now()}`,
+            timeAgo: 'Just now',
+            type: 'logistics',
+            text: `${item.name} commissioned live at ${dmsStr}${isSeaLocation ? ' (Open Sea)' : ''}.`,
+          },
+        ],
+        units: isSeaBase
+          ? [
+              { id: `${baseId}-inf`, name: 'Marine Security Detachment', count: 800, type: 'infantry', code: 'MARINES' },
+              { id: `${baseId}-air`, name: 'Carrier Strike Fighters', count: 28, type: 'aircraft', code: 'SEA-WING' },
+              { id: `${baseId}-sam`, name: 'Naval Aegis Air Defense', count: 10, type: 'air-defense', code: 'AEGIS-NET' },
+              { id: `${baseId}-msl`, name: 'Cruise Missile VLS Salvo', count: 32, type: 'missile', code: 'VLS-SALVO' },
+            ]
+          : [
+              { id: `${baseId}-inf`, name: 'Garrison Infantry Regiment', count: 1200, type: 'infantry', code: 'FOB-GUARD' },
+              { id: `${baseId}-air`, name: 'Tactical Fighter Squadron', count: 24, type: 'aircraft', code: 'AIR-WING' },
+              { id: `${baseId}-tnk`, name: 'Main Battle Tanks', count: 36, type: 'armor', code: 'ARMOR-DIV' },
+              { id: `${baseId}-sam`, name: 'Patriot SAM Battery', count: 8, type: 'air-defense', code: 'SAM-NET' },
+              { id: `${baseId}-msl`, name: 'Tactical Cruise Missiles', count: 24, type: 'missile', code: 'CRUISE-SALVO' },
+            ],
+      };
+
+      onDeductMoney(item.cost);
+      onMilitaryBaseBuilt?.(newBase);
+
+      onAddNotification(
+        `${item.name} Constructed`,
+        `Playable 3D military base live at ${dmsStr}${locationLabel ? ` (${locationLabel})` : ''}. Cost: ${item.costFormatted}.`
+      );
+
+      showBanner(
+        'success',
+        `Commissioned ${newBase.name} at ${dmsStr}. Ready to deploy & strike.`
+      );
+      return;
+    }
+
     const newStructure = createPlacedStructure({
       blueprintId: item.id,
       name: item.name,
@@ -668,8 +782,8 @@ export default function ConstructModal({
       ownerCountryCode: userCountry.code.toUpperCase(),
       ownerCountryName: userCountry.name,
       ownerFlagUrl: userCountry.flagUrl,
-      cityId: nearestCity?.id,
-      cityName: territory.cityName || nearestCity?.name,
+      cityId: isSeaLocation ? undefined : nearestCity?.id,
+      cityName: locationLabel,
       lat: parsedCoord.lat,
       lng: parsedCoord.lng,
       maxHp: item.maxHp,
@@ -677,7 +791,7 @@ export default function ConstructModal({
       defenseBonus: item.defenseBonus,
       energyOutputMw: item.energyOutputMw,
       steelOutputTonsDay: item.steelOutputTonsDay,
-      productionLabel: item.productionLabel,
+      productionLabel: isSeaLocation ? `${item.productionLabel} (Offshore)` : item.productionLabel,
     });
 
     onDeductMoney(item.cost);
@@ -781,7 +895,7 @@ export default function ConstructModal({
               <span>SECTOR DIVISIONS</span>
             </div>
             <p className="text-[10px] font-mono text-zinc-400 mt-1">
-              Build inside sovereign or occupied territory
+              Build on sovereign land, occupied territory, or open sea
             </p>
           </div>
 
@@ -835,7 +949,7 @@ export default function ConstructModal({
                 <div className="flex items-center gap-2">
                   <MapPin className="w-4 h-4 text-amber-400" />
                   <span className="text-xs font-mono font-bold uppercase tracking-wider text-amber-300">
-                    Placement Coordinates (Sovereign or Occupied Land)
+                    Placement Coordinates (Land, Occupied Territory, or Open Sea)
                   </span>
                 </div>
                 {parsedCoord ? (

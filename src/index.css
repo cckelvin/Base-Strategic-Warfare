@@ -130,6 +130,44 @@ body,
   background-size: 70px 70px;
 }
 
+/* Zoom-gated unit visibility: keep map lines crystal clear at global zoom; show small crisp units only when zoomed in closely */
+.zoom-units-hidden .unit-detail-wrap {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.4);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.zoom-units-hidden .unit-radar-blip {
+  opacity: 1;
+  transition: opacity 0.18s ease;
+}
+
+.zoom-units-visible .unit-detail-wrap {
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.zoom-units-visible .unit-radar-blip {
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.zoom-bases-hidden .military-base-marker-icon {
+  opacity: 0.5;
+  transform: scale(0.68);
+}
+
+.real-city-marker-icon {
+  background: transparent !important;
+  border: none !important;
+}
+
+.zoom-cities-hidden .real-city-marker-label {
+  display: none;
+}
+
 
 
 

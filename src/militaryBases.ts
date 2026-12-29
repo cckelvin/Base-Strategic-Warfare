@@ -1560,7 +1560,7 @@ export function deployUnitsToBase(
   baseId: string,
   unitName: string,
   count: number,
-  category: 'infantry' | 'aircraft' | 'armor' | 'air-defense',
+  category: 'infantry' | 'aircraft' | 'armor' | 'air-defense' | 'missile' | 'naval',
   unitCode?: string
 ): MilitaryBase[] {
   if (typeof window === 'undefined' || !window.localStorage) return getAllMilitaryBases();

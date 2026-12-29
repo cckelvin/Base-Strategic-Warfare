@@ -19,12 +19,12 @@ export function createTacticalUnitMapIcon(
 
   // SVG graphic depending on unit type
   let unitSvg = '';
-  let iconWidth = 54;
-  let iconHeight = 54;
+  let iconWidth = 30;
+  let iconHeight = 30;
 
   if (primaryCategory === 'missile') {
-    iconWidth = 60;
-    iconHeight = 60;
+    iconWidth = 32;
+    iconHeight = 32;
     // MISSILE: Long streamlined rocket body with guidance fins, illuminating rocket fire flame effect at tail
     unitSvg = `
       <div class="relative w-full h-full flex items-center justify-center">
@@ -61,8 +61,8 @@ export function createTacticalUnitMapIcon(
       </div>
     `;
   } else if (primaryCategory === 'air') {
-    iconWidth = 56;
-    iconHeight = 56;
+    iconWidth = 32;
+    iconHeight = 32;
     // JET: Satellite / side-tilted top-down supersonic fighter jet with delta wings & afterburner flame
     unitSvg = `
       <div class="relative w-full h-full flex items-center justify-center">
@@ -87,8 +87,8 @@ export function createTacticalUnitMapIcon(
       </div>
     `;
   } else if (primaryCategory === 'armor') {
-    iconWidth = 52;
-    iconHeight = 52;
+    iconWidth = 28;
+    iconHeight = 28;
     // TANK: Top-down satellite view of Main Battle Tank (tracks, hull, rotating turret & long cannon)
     unitSvg = `
       <div class="relative w-full h-full flex items-center justify-center">
@@ -126,8 +126,8 @@ export function createTacticalUnitMapIcon(
     `;
   } else {
     // INFANTRY / SQUAD TRANSPORT
-    iconWidth = 48;
-    iconHeight = 48;
+    iconWidth = 26;
+    iconHeight = 26;
     unitSvg = `
       <div class="relative w-full h-full flex items-center justify-center">
         <!-- APC / Squad Armored Transport -->
@@ -200,24 +200,30 @@ export function createTacticalUnitMapIcon(
 
   const html = `
     <div class="relative group cursor-pointer" style="width: ${iconWidth}px; height: ${iconHeight}px; will-change: transform;">
-      <!-- Rotated Vehicle / Unit Container (transparent hitbox when 3D .glb model is active) -->
-      ${bodyHtml}
+      <!-- Small glowing radar blip visible ONLY when zoomed out so trajectory lines remain clear -->
+      <div class="unit-radar-blip absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-none"
+           style="width:8px;height:8px;background:${dotStyleColor};box-shadow:0 0 10px ${dotStyleColor},0 0 4px #fff;border:1.5px solid #fff;"></div>
 
-      <!-- Tactical Status Tag (Always upright) -->
-      <div class="absolute -top-4 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold whitespace-nowrap flex items-center gap-1" style="${badgeStyleAttr}">
-        <span style="width:6px;height:6px;border-radius:9999px;background:${dotStyleColor};display:inline-block;"></span>
-        <span>${statusTag}</span>
-        <span style="color:#e4e4e7;">${totalUnitsCount}x</span>
-        <span style="color:${condColor};">${condPct}%</span>
-      </div>
+      <!-- Detailed unit hitbox & compact badge (hidden when zoomed out, revealed when zoomed in closely) -->
+      <div class="unit-detail-wrap relative w-full h-full">
+        ${bodyHtml}
 
-      <!-- Condition Bar & Speed/Strength Tag -->
-      <div class="absolute -bottom-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-0.5 pointer-events-none">
-        <div style="width:36px;height:3px;border-radius:2px;background:#27272a;overflow:hidden;border:0.5px solid #09090b;">
-          <div style="width:${condPct}%;height:100%;background:${condColor};"></div>
+        <!-- Compact Tactical Status Tag -->
+        <div class="absolute -top-3.5 left-1/2 -translate-x-1/2 px-1 py-0.2 rounded border text-[8px] font-mono font-bold whitespace-nowrap flex items-center gap-0.5" style="${badgeStyleAttr}">
+          <span style="width:4px;height:4px;border-radius:9999px;background:${dotStyleColor};display:inline-block;"></span>
+          <span>${statusTag}</span>
+          <span style="color:#e4e4e7;">${totalUnitsCount}x</span>
+          <span style="color:${condColor};">${condPct}%</span>
         </div>
-        <div class="px-1 py-0.2 rounded bg-black/85 border border-zinc-700 text-[8px] font-mono text-zinc-300 whitespace-nowrap">
-          ${cruisingSpeedKmH} km/h (5x) • ${curStr}
+
+        <!-- Compact Condition Bar & Speed -->
+        <div class="absolute -bottom-3.5 left-1/2 -translate-x-1/2 flex flex-col items-center gap-0.5 pointer-events-none">
+          <div style="width:26px;height:2.5px;border-radius:2px;background:#27272a;overflow:hidden;border:0.5px solid #09090b;">
+            <div style="width:${condPct}%;height:100%;background:${condColor};"></div>
+          </div>
+          <div class="px-1 rounded bg-black/85 border border-zinc-700/80 text-[7px] font-mono text-zinc-300 whitespace-nowrap">
+            ${cruisingSpeedKmH}km/h • ${curStr}
+          </div>
         </div>
       </div>
     </div>
