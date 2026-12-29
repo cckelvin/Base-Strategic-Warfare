@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import * as L from 'leaflet';
 import {
   CircleDollarSign,
@@ -25,9 +25,10 @@ import {
   RotateCcw,
   Navigation,
   Radio,
+  Flag,
 } from 'lucide-react';
 import { COUNTRIES, CountryFlag } from './countries';
-import { MILITARY_BASES, getAllMilitaryBases, MilitaryBase, updateBaseGarrison } from './militaryBases';
+import { MILITARY_BASES, getAllMilitaryBases, MilitaryBase, updateBaseGarrison, getUnitCategory } from './militaryBases';
 import BaseModal from './BaseModal';
 import UserInfoModal from './UserInfoModal';
 import SplashScreen from './SplashScreen';
@@ -35,10 +36,22 @@ import NotificationsModal from './NotificationsModal';
 import CitiesModal from './CitiesModal';
 import ConstructModal from './ConstructModal';
 import { MilitaryModal } from './MilitaryModal';
+import DiplomacyModal from './DiplomacyModal';
 import GameInitModal from './GameInitModal';
 import { INITIAL_NOTIFICATIONS, NotificationCategory, NotificationItem } from './notificationsData';
 import { AiCountryAgent, createInitialAiAgents, trainAiStep } from './aiLearningSystem';
-import { STRATEGIC_CITIES } from './citiesData';
+import { STRATEGIC_CITIES, StrategicCity } from './citiesData';
+import { getAllKnownCities } from './cityMapService';
+import {
+  PlacedStructure,
+  loadPlacedStructures,
+  savePlacedStructures,
+  damageStructuresAtCoordinate,
+  computeMissionStrikeDamage,
+  repairStructureInList,
+  removeStructureFromList,
+  createStructureMapIcon,
+} from './structuresStore';
 import {
   ActiveMission,
   MissionType,
@@ -51,12 +64,35 @@ import {
   abortMission,
   interpolateCoordinates,
   calculateBearingDegrees,
+  calculateHaversineDistanceKm,
+  calculateGameTravelDurationMs,
+  getMissionLineColor,
+  formatDurationEta,
 } from './missionService';
 import {
+  DiplomacyState,
+  BaseIntegrityRecord,
+  loadDiplomacyState,
+  saveDiplomacyState,
+  loadBaseIntegrityMap,
+  saveBaseIntegrityMap,
+  getBaseIntegrity,
+  damageBasesAtCoordinate,
+  computeConditionPercent,
+} from './diplomacyStore';
+import {
   createTacticalUnitMapIcon,
+  createBattleFightIcon,
   createStrikeImpactIcon,
   createDeployedOutpostIcon,
 } from './unitMapIcons';
+import Map3DOverlay from './Map3DOverlay';
+import { PWAInstallButton } from './PWAInstallButton';
+import { OfflineIndicator } from './OfflineIndicator';
+import { UtcClockBadge } from './UtcClockBadge';
+import { ResourceUpdateModal } from './ResourceUpdateModal';
+import { checkForResourceUpdates, UpdateCheckResult } from './resourceUpdater';
+import { subscribeSwStatus } from './offlineCache';
 
 
 // Formats coordinates to DMS and Decimal string
@@ -83,11 +119,89 @@ function formatCoordinates(lat: number, lng: number) {
 export default function App() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
+  const [mapInstance, setMapInstance] = useState<L.Map | null>(null);
   const pinMarkerRef = useRef<L.Marker | null>(null);
   const missionsLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const structuresLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const basesLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const defenseLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const interceptLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const structureHandlesRef = useRef<Map<string, { marker: L.Marker; signature: string }>>(new Map());
+  const baseHandlesRef = useRef<Map<string, { marker: L.Marker; signature: string }>>(new Map());
+  const aiStrikeTimersRef = useRef<number[]>([]);
+  const interceptTimersRef = useRef<number[]>([]);
+  const defenseCooldownsRef = useRef<Record<string, number>>({});
+  const missionHandlesRef = useRef<
+    Map<
+      string,
+      {
+        glowLine?: L.Polyline;
+        coreLine?: L.Polyline;
+        targetMarker?: L.Marker;
+        unitMarker?: L.Marker;
+        status: ActiveMission['status'];
+        type: ActiveMission['type'];
+        isCompleted: boolean;
+        condition: number;
+        lineColor: string;
+      }
+    >
+  >(new Map());
+  const activeMissionsRef = useRef<ActiveMission[]>([]);
+  const lastMissionSaveRef = useRef<number>(0);
+
+  // Live placed buildings/industries (Steel Mills, refineries, power plants, etc.)
+  const [placedStructures, setPlacedStructures] = useState<PlacedStructure[]>(() =>
+    loadPlacedStructures()
+  );
+  const placedStructuresRef = useRef<PlacedStructure[]>(placedStructures);
+  useEffect(() => {
+    placedStructuresRef.current = placedStructures;
+  }, [placedStructures]);
+
+  // Real-world cities merged from baseline + cached OpenStreetMap lookups
+  const [knownCities, setKnownCities] = useState<StrategicCity[]>(() => getAllKnownCities());
+
+  // Cross-modal prefill helpers (Build Here from Cities, Attack from map structure popup)
+  const [initialBuildCoord, setInitialBuildCoord] = useState<{
+    lat: number;
+    lng: number;
+    label?: string;
+  } | null>(null);
+  const [initialBaseTargetCoord, setInitialBaseTargetCoord] = useState<{
+    lat: number;
+    lng: number;
+    name?: string;
+  } | null>(null);
 
   // Active missions moving across the world map with real-world km and speed
   const [activeMissions, setActiveMissions] = useState<ActiveMission[]>(() => getSavedMissions());
+  useEffect(() => {
+    activeMissionsRef.current = activeMissions;
+  }, [activeMissions]);
+
+  // First-time download & delta update checker state
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const hasCodeUpdateRef = useRef(false);
+  const updateCheckDismissedRef = useRef(false);
+
+  // Memoize military bases so localStorage isn't parsed twice every render
+  const [basesVersion, setBasesVersion] = useState(0);
+  const allBases = useMemo(() => getAllMilitaryBases(), [basesVersion]);
+  const allBasesRef = useRef<MilitaryBase[]>(allBases);
+  useEffect(() => {
+    allBasesRef.current = allBases;
+  }, [allBases]);
+
+  // Persistent universal base integrity (Strength 1-1000+ & Condition 1-100%)
+  const [baseIntegrityMap, setBaseIntegrityMap] = useState<Record<string, BaseIntegrityRecord>>(() =>
+    loadBaseIntegrityMap()
+  );
+  const baseIntegrityRef = useRef<Record<string, BaseIntegrityRecord>>(baseIntegrityMap);
+  useEffect(() => {
+    baseIntegrityRef.current = baseIntegrityMap;
+  }, [baseIntegrityMap]);
 
   // Selected Base for full-page popup modal
   const [selectedBase, setSelectedBase] = useState<MilitaryBase | null>(null);
@@ -114,6 +228,25 @@ export default function App() {
     }
     return COUNTRIES[0];
   });
+  const selectedCountryRef = useRef<CountryFlag>(selectedCountry);
+  useEffect(() => {
+    selectedCountryRef.current = selectedCountry;
+  }, [selectedCountry]);
+
+  // Persistent diplomacy state (relations, wars, treaties, trade deals, messages, ceasefires)
+  const [diplomacyState, setDiplomacyState] = useState<DiplomacyState>(() =>
+    loadDiplomacyState(selectedCountry.code)
+  );
+  const diplomacyStateRef = useRef<DiplomacyState>(diplomacyState);
+  useEffect(() => {
+    diplomacyStateRef.current = diplomacyState;
+  }, [diplomacyState]);
+
+  const handleUpdateDiplomacy = (next: DiplomacyState) => {
+    diplomacyStateRef.current = next;
+    saveDiplomacyState(next);
+    setDiplomacyState(next);
+  };
 
   // Full-page user info modal when country flag is clicked
   const [isUserInfoOpen, setIsUserInfoOpen] = useState(false);
@@ -122,8 +255,35 @@ export default function App() {
   // 5-second heavy graphics splash screen state
   const [showSplash, setShowSplash] = useState(true);
 
-  // Intelligence & notifications state
-  const [notifications, setNotifications] = useState<NotificationItem[]>(INITIAL_NOTIFICATIONS);
+  // Intelligence & notifications state (persisted locally for offline access)
+  const [notifications, setNotifications] = useState<NotificationItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('base_warfare_notifications');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // fallback
+    }
+    return INITIAL_NOTIFICATIONS;
+  });
+
+  const notificationsRef = useRef(notifications);
+  useEffect(() => {
+    notificationsRef.current = notifications;
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem(
+          'base_warfare_notifications',
+          JSON.stringify(notifications.slice(0, 60))
+        );
+      } catch {
+        // ignore quota errors
+      }
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [notifications]);
   const [isNotificationsPageOpen, setIsNotificationsPageOpen] = useState(false);
   const [selectedNotificationCategory, setSelectedNotificationCategory] = useState<NotificationCategory | undefined>(undefined);
 
@@ -148,6 +308,9 @@ export default function App() {
   // Full-page Military command modal state
   const [isMilitaryOpen, setIsMilitaryOpen] = useState<boolean>(false);
 
+  // Full-page Diplomacy modal state
+  const [isDiplomacyOpen, setIsDiplomacyOpen] = useState<boolean>(false);
+
   // Occupied city IDs state (for cities section restriction)
   const [occupiedCityIds, setOccupiedCityIds] = useState<string[]>(() => {
     const saved = localStorage.getItem('base_warfare_occupied_cities');
@@ -159,13 +322,16 @@ export default function App() {
     return ['city-cairo'];
   });
 
-  const handleToggleOccupyCity = (cityId: string) => {
+  const handleToggleOccupyCity = (cityId: string, cityObj?: StrategicCity) => {
     setOccupiedCityIds((prev) => {
       const isAlreadyOccupied = prev.includes(cityId);
       const updated = isAlreadyOccupied ? prev.filter((id) => id !== cityId) : [...prev, cityId];
       localStorage.setItem('base_warfare_occupied_cities', JSON.stringify(updated));
 
-      const targetCity = STRATEGIC_CITIES.find((c) => c.id === cityId);
+      const targetCity =
+        cityObj ||
+        knownCities.find((c) => c.id === cityId) ||
+        STRATEGIC_CITIES.find((c) => c.id === cityId);
       const cityName = targetCity ? targetCity.name : cityId;
 
       if (isAlreadyOccupied) {
@@ -264,20 +430,60 @@ export default function App() {
     });
   };
 
-  // Internal Learning AI System State (Controls all foreign nations)
+  // Internal Learning AI System State (Controls all foreign nations, persisted offline)
   const [aiAgents, setAiAgents] = useState<Record<string, AiCountryAgent>>(() => {
+    try {
+      const saved = localStorage.getItem('base_warfare_ai_agents');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // fallback
+    }
     return createInitialAiAgents(selectedCountry.code);
   });
+
+  const aiAgentsRef = useRef(aiAgents);
+  useEffect(() => {
+    aiAgentsRef.current = aiAgents;
+  }, [aiAgents]);
+
+  // Persist AI agents periodically and on page hide instead of every tick
+  useEffect(() => {
+    const flushAiAndState = () => {
+      try {
+        localStorage.setItem('base_warfare_ai_agents', JSON.stringify(aiAgentsRef.current));
+        localStorage.setItem(
+          'base_warfare_notifications',
+          JSON.stringify(notificationsRef.current.slice(0, 60))
+        );
+        saveActiveMissions(activeMissionsRef.current);
+      } catch {
+        // ignore quota errors
+      }
+    };
+
+    const persistTimer = setInterval(flushAiAndState, 25000);
+    window.addEventListener('pagehide', flushAiAndState);
+    return () => {
+      clearInterval(persistTimer);
+      window.removeEventListener('pagehide', flushAiAndState);
+    };
+  }, []);
+
   const [lastAiTrainingLog, setLastAiTrainingLog] = useState<string | null>(null);
 
-  // AI Training Loop: Foreign nations adapt economy and warfare from training experiences
+  // AI Training Loop: Foreign nations adapt economy and warfare (paused when tab is hidden)
   useEffect(() => {
     const interval = setInterval(() => {
+      if (document.hidden) return;
       setAiAgents((prevAgents) => {
         const { updatedAgents, trainingLog } = trainAiStep(prevAgents, selectedCountry.code);
         if (trainingLog) {
           setLastAiTrainingLog(trainingLog.message);
-          // Occasionally trigger an Intelligence alert in the news feed
           if (Math.random() < 0.25) {
             setNotifications((n) => [
               {
@@ -292,16 +498,55 @@ export default function App() {
                 source: 'AI MATRIX SURVEILLANCE',
                 isRead: false,
               },
-              ...n,
+              ...n.slice(0, 59),
             ]);
           }
         }
         return updatedAgents;
       });
-    }, 6500);
+    }, 12000);
 
     return () => clearInterval(interval);
   }, [selectedCountry.code]);
+
+  // Listen for Service Worker code updates & run first-time/delta resource check
+  useEffect(() => {
+    const runUpdateCheck = async () => {
+      if (updateCheckDismissedRef.current) return;
+      const result = await checkForResourceUpdates(hasCodeUpdateRef.current);
+      if (result.mode === 'first-install' || result.mode === 'delta-update') {
+        setUpdateCheckResult(result);
+        setShowUpdateModal(true);
+      }
+    };
+
+    const unsubSw = subscribeSwStatus((status) => {
+      if (status.needRefresh && !hasCodeUpdateRef.current) {
+        hasCodeUpdateRef.current = true;
+        updateCheckDismissedRef.current = false;
+        runUpdateCheck();
+      }
+    });
+
+    // Check shortly after entering the game so first paint is instant
+    const startupTimer = setTimeout(() => {
+      if (!showSplash) {
+        runUpdateCheck();
+      }
+    }, 600);
+
+    const handleOnline = () => {
+      updateCheckDismissedRef.current = false;
+      runUpdateCheck();
+    };
+
+    window.addEventListener('online', handleOnline);
+    return () => {
+      unsubSw();
+      clearTimeout(startupTimer);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [showSplash]);
 
   const handleInitializeGame = (country: CountryFlag, newUserId: string, newWorldId: string) => {
     setSelectedCountry(country);
@@ -315,9 +560,11 @@ export default function App() {
     localStorage.setItem('base_warfare_world_id', newWorldId);
     localStorage.setItem('base_warfare_selected_country', JSON.stringify(country));
 
-    // Re-initialize foreign AI learning models based on player country
+    // Re-initialize foreign AI learning models & diplomacy relations based on player country
     const agents = createInitialAiAgents(country.code);
     setAiAgents(agents);
+    const nextDiplomacy = loadDiplomacyState(country.code);
+    handleUpdateDiplomacy(nextDiplomacy);
 
     setNotifications((prev) => [
       {
@@ -339,6 +586,14 @@ export default function App() {
   const handleDeductMoney = (amount: number) => {
     setMoney((prev) => {
       const next = Math.max(0, prev - amount);
+      localStorage.setItem('base_warfare_treasury', String(next));
+      return next;
+    });
+  };
+
+  const handleRewardMoney = (amount: number) => {
+    setMoney((prev) => {
+      const next = prev + Math.max(0, amount);
       localStorage.setItem('base_warfare_treasury', String(next));
       return next;
     });
@@ -379,9 +634,6 @@ export default function App() {
   const [isEditingMoney, setIsEditingMoney] = useState<boolean>(false);
   const [tempMoneyInput, setTempMoneyInput] = useState<string>('100000000');
 
-  // Real-world UTC Game Time
-  const [currentUtc, setCurrentUtc] = useState<Date>(new Date());
-
   // Compass Pinpoint Mode & Universal Planetary Coordinates (Permanent, persistent and copyable)
   const [isPinpointActive, setIsPinpointActive] = useState<boolean>(false);
   const [pinnedCoord, setPinnedCoord] = useState<{ lat: number; lng: number } | null>(() => {
@@ -403,6 +655,9 @@ export default function App() {
   const isPinpointActiveRef = useRef(isPinpointActive);
   useEffect(() => {
     isPinpointActiveRef.current = isPinpointActive;
+    if (isPinpointActive) {
+      mapInstanceRef.current?.closePopup();
+    }
     if (mapContainerRef.current) {
       if (isPinpointActive) {
         mapContainerRef.current.classList.add('crosshair-cursor');
@@ -412,19 +667,11 @@ export default function App() {
     }
   }, [isPinpointActive]);
 
-  // Update real-world UTC time every second
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setCurrentUtc(new Date());
-    }, 1000);
-
-    return () => clearInterval(timer);
-  }, []);
-
   // Save selected country to local storage
   const handleSelectCountry = (country: CountryFlag) => {
     setSelectedCountry(country);
     localStorage.setItem('base_warfare_selected_country', JSON.stringify(country));
+    handleUpdateDiplomacy(loadDiplomacyState(country.code));
     setIsCountryPickerOpen(false);
   };
 
@@ -559,36 +806,44 @@ export default function App() {
     pinMarkerRef.current = marker;
   };
 
-  // Helper to create a realistic pentagon building military base icon (tiny on map but clear, pentagon building architecture)
-  const createMilitaryBaseIcon = (base: MilitaryBase) => {
+  const pinCoordinateAt = (lat: number, lng: number) => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    const normalizedLat = Number(lat.toFixed(6));
+    const normalizedLng = Number(lng.toFixed(6));
+    const newCoord = { lat: normalizedLat, lng: normalizedLng };
+    setPinnedCoord(newCoord);
+    localStorage.setItem('base_warfare_pinned_coord', JSON.stringify(newCoord));
+    renderMarkerOnMap(map, normalizedLat, normalizedLng);
+  };
+
+  const pinCoordinateAtRef = useRef(pinCoordinateAt);
+  useEffect(() => {
+    pinCoordinateAtRef.current = pinCoordinateAt;
+  });
+
+  // Transparent hitbox + crisp country flag & condition bar floating over the real 3D Militarybase.glb model
+  const createMilitaryBaseIcon = (
+    base: MilitaryBase,
+    integrity: { condition: number; strength: number; maxStrength: number }
+  ) => {
+    const barColor =
+      integrity.condition >= 70
+        ? '#10b981'
+        : integrity.condition >= 35
+        ? '#f59e0b'
+        : '#ef4444';
     return L.divIcon({
       className: 'military-base-marker-icon',
-      iconSize: [28, 28],
-      iconAnchor: [14, 14],
+      iconSize: [44, 48],
+      iconAnchor: [22, 24],
       html: `
-        <div class="relative w-7 h-7 flex items-center justify-center cursor-pointer military-base-pin" title="${base.name} (${base.countryName})">
-          <!-- Subtle radar beacon ring radiating from fortress -->
-          <div class="absolute inset-0 rounded-full border border-amber-400/80 animate-base-beacon pointer-events-none"></div>
-
-          <!-- Pentagon Building Architecture SVG Marker -->
-          <svg class="w-6 h-6 drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)]" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <!-- Pentagon Outer Wall Ring -->
-            <polygon points="50,4 96,37 79,90 21,90 4,37" fill="#09090b" stroke="#f59e0b" stroke-width="4.5" stroke-linejoin="round"/>
-            
-            <!-- Concentric Pentagon Corridors (Pentagon building rings) -->
-            <polygon points="50,15 85,41 72,81 28,81 15,41" fill="#18181b" stroke="#d97706" stroke-width="2.5" stroke-linejoin="round"/>
-            <polygon points="50,26 74,44 65,72 35,72 26,44" fill="#27272a" stroke="#b45309" stroke-width="2" stroke-linejoin="round"/>
-            
-            <!-- Pentagon Central Courtyard / Command Hub -->
-            <polygon points="50,38 63,48 58,63 42,63 37,48" fill="#f59e0b" stroke="#78350f" stroke-width="1.5" stroke-linejoin="round"/>
-            
-            <!-- Center Tactical Beacon Core -->
-            <circle cx="50" cy="53" r="3.5" fill="#fef08a" />
-          </svg>
-
-          <!-- Micro country ownership flag pip -->
-          <div class="absolute -top-1 -right-1 w-3.5 h-2.5 rounded-[2px] border border-black overflow-hidden shadow-md">
-            <img src="${base.flagUrl}" class="w-full h-full object-cover" alt="" />
+        <div class="relative w-11 h-12 flex flex-col items-center justify-between cursor-pointer military-base-pin" title="${base.name} (${base.countryName}) — ${integrity.condition}% • ${integrity.strength}/${integrity.maxStrength} STR">
+          <div class="self-end -mt-1 -mr-0.5 w-4 h-2.5 rounded-[2px] border border-black overflow-hidden shadow">
+            <img src="${base.flagUrl}" loading="lazy" decoding="async" class="w-full h-full object-cover" alt="" />
+          </div>
+          <div style="width:32px;height:3.5px;background:rgba(9,9,11,0.9);border:1px solid #09090b;border-radius:2px;overflow:hidden;margin-bottom:2px;">
+            <div style="width:${integrity.condition}%;height:100%;background:${barColor};"></div>
           </div>
         </div>
       `,
@@ -635,7 +890,7 @@ export default function App() {
           '&copy; <a href="https://www.esri.com/" target="_blank" rel="noreferrer">Esri</a> World Imagery',
         maxZoom: 10,
         noWrap: false,
-        keepBuffer: 6,
+        keepBuffer: 2,
         updateWhenIdle: true,
         updateWhenZooming: false,
       }
@@ -648,25 +903,11 @@ export default function App() {
         attribution: '',
         maxZoom: 10,
         opacity: 0.9,
-        keepBuffer: 6,
+        keepBuffer: 2,
         updateWhenIdle: true,
+        updateWhenZooming: false,
       }
     ).addTo(map);
-
-    // Place realistic military base icons in requested locations
-    const currentMilitaryBases = getAllMilitaryBases();
-    currentMilitaryBases.forEach((base) => {
-      const baseIcon = createMilitaryBaseIcon(base);
-      const baseMarker = L.marker([base.lat, base.lng], {
-        icon: baseIcon,
-        zIndexOffset: 500,
-      }).addTo(map);
-
-      // On click: Open full page emerges modal with base details
-      baseMarker.on('click', () => {
-        setSelectedBase(base);
-      });
-    });
 
     // If there is an existing pinned universal coordinate, render the permanent marker
     if (pinnedCoord) {
@@ -676,18 +917,11 @@ export default function App() {
     // Single stable click handler for map
     map.on('click', (e: L.LeafletMouseEvent) => {
       if (!isPinpointActiveRef.current) return;
-
-      const normalizedLat = Number(e.latlng.lat.toFixed(6));
-      const normalizedLng = Number(e.latlng.lng.toFixed(6));
-
-      const newCoord = { lat: normalizedLat, lng: normalizedLng };
-      setPinnedCoord(newCoord);
-      localStorage.setItem('base_warfare_pinned_coord', JSON.stringify(newCoord));
-
-      renderMarkerOnMap(map, normalizedLat, normalizedLng);
+      pinCoordinateAtRef.current(e.latlng.lat, e.latlng.lng);
     });
 
     mapInstanceRef.current = map;
+    setMapInstance(map);
 
     // Handle container resize
     const handleResize = () => {
@@ -699,18 +933,221 @@ export default function App() {
       map.invalidateSize();
     }, 300);
 
+    // Layer group for military facility radar domes (SAM, Drone Hive, ICBM, Orbital)
+    const defenseLayer = L.layerGroup().addTo(map);
+    defenseLayerGroupRef.current = defenseLayer;
+
+    // Layer group for short-lived interceptor laser lines & blast flashes
+    const interceptLayer = L.layerGroup().addTo(map);
+    interceptLayerGroupRef.current = interceptLayer;
+
+    // Layer group for military bases (reactively updated when integrity changes / bases destroyed)
+    const basesLayer = L.layerGroup().addTo(map);
+    basesLayerGroupRef.current = basesLayer;
+
     // Layer group for tactical active missions (units, polylines, impacts)
     const missionsLayer = L.layerGroup().addTo(map);
     missionsLayerGroupRef.current = missionsLayer;
 
+    // Layer group for live constructed industries & buildings
+    const structuresLayer = L.layerGroup().addTo(map);
+    structuresLayerGroupRef.current = structuresLayer;
+
     return () => {
       window.removeEventListener('resize', handleResize);
       clearTimeout(resizeTimeout);
+      aiStrikeTimersRef.current.forEach((id) => window.clearTimeout(id));
+      aiStrikeTimersRef.current = [];
+      interceptTimersRef.current.forEach((id) => window.clearTimeout(id));
+      interceptTimersRef.current = [];
+      missionHandlesRef.current.clear();
+      structureHandlesRef.current.clear();
+      baseHandlesRef.current.clear();
       map.remove();
       mapInstanceRef.current = null;
+      setMapInstance(null);
+      defenseLayerGroupRef.current = null;
+      interceptLayerGroupRef.current = null;
+      basesLayerGroupRef.current = null;
       missionsLayerGroupRef.current = null;
+      structuresLayerGroupRef.current = null;
     };
   }, []);
+
+  // =========================================================================
+  // REACTIVE COUNTRY AI INTELLIGENCE: Counter-strikes, treaties & war loop
+  // =========================================================================
+  const launchAiCounterStrike = (countryCode: string, reason: string) => {
+    const code = countryCode.toUpperCase();
+    const playerCode = selectedCountryRef.current.code.toUpperCase();
+    if (code === playerCode) return;
+
+    const dip = diplomacyStateRef.current;
+    if (!dip.wars[code]) return;
+    if ((dip.ceasefireUntil[code] || 0) > Date.now()) return;
+
+    // Find surviving base belonging to this foreign nation
+    const countryBases = allBasesRef.current.filter(
+      (b) =>
+        b.countryCode.toUpperCase() === code &&
+        !getBaseIntegrity(b, baseIntegrityRef.current).destroyed
+    );
+    if (countryBases.length === 0) return;
+
+    const launchBase = countryBases[Math.floor(Math.random() * countryBases.length)];
+
+    // Select a realistic counter-strike package from available base units
+    const usable = launchBase.units.filter((u) => u.count > 0);
+    if (usable.length === 0) return;
+
+    const byCatPriority = (cat: string) => {
+      if (cat === 'missile') return 0;
+      if (cat === 'air') return 1;
+      if (cat === 'armor') return 2;
+      if (cat === 'naval') return 3;
+      return 4;
+    };
+
+    const sorted = [...usable].sort(
+      (a, b) => byCatPriority(getUnitCategory(a)) - byCatPriority(getUnitCategory(b))
+    );
+    const picked = sorted.slice(0, Math.min(2, sorted.length));
+    const units: MissionSquadUnit[] = picked.map((u) => {
+      const cat = getUnitCategory(u);
+      const maxSend = cat === 'missile' ? 2 : cat === 'air' ? 2 : 3;
+      return {
+        unitId: u.id,
+        name: u.name,
+        category: cat,
+        count: Math.max(1, Math.min(u.count, maxSend)),
+      };
+    });
+    const primaryCategory = units[0].category;
+
+    // Pick a valid player target: placed building, surviving player base, or open player unit
+    const playerStructures = placedStructuresRef.current.filter(
+      (s) => s.ownerCountryCode.toUpperCase() === playerCode
+    );
+    const playerBases = allBasesRef.current.filter(
+      (b) =>
+        b.countryCode.toUpperCase() === playerCode &&
+        !getBaseIntegrity(b, baseIntegrityRef.current).destroyed
+    );
+    const playerOpenUnits = activeMissionsRef.current.filter(
+      (m) =>
+        m.countryCode.toUpperCase() === playerCode &&
+        !m.isAiMission &&
+        (m.status === 'active' || m.status === 'halted' || m.status === 'fighting')
+    );
+
+    const candidates: { lat: number; lng: number; name: string }[] = [];
+    playerStructures.forEach((s) =>
+      candidates.push({ lat: s.lat, lng: s.lng, name: `${s.name}` })
+    );
+    playerBases.forEach((b) =>
+      candidates.push({ lat: b.lat, lng: b.lng, name: `${b.name}` })
+    );
+    playerOpenUnits.forEach((m) =>
+      candidates.push({ lat: m.currentLat, lng: m.currentLng, name: `Deployed Unit (${m.baseName})` })
+    );
+    if (candidates.length === 0) return;
+
+    const target = candidates[Math.floor(Math.random() * candidates.length)];
+    const aiMission = createMission({
+      type: 'strike',
+      baseId: launchBase.id,
+      baseName: launchBase.name,
+      countryCode: launchBase.countryCode,
+      units,
+      primaryCategory,
+      startLat: launchBase.lat,
+      startLng: launchBase.lng,
+      targetLat: target.lat,
+      targetLng: target.lng,
+      targetName: target.name,
+      isAiMission: true,
+    });
+
+    const nextMissions = [...activeMissionsRef.current, aiMission];
+    activeMissionsRef.current = nextMissions;
+    saveActiveMissions(nextMissions);
+    setActiveMissions(nextMissions);
+
+    const countryName =
+      COUNTRIES.find((c) => c.code.toUpperCase() === code)?.name || launchBase.countryName;
+    setNotifications((n) => [
+      {
+        id: `ai-strike-${Date.now()}-${code}`,
+        category: 'military',
+        title: `INCOMING ${countryName.toUpperCase()} COUNTER-STRIKE`,
+        summary: `${launchBase.name} launched ${units.reduce((s, u) => s + u.count, 0)} unit(s) targeting ${target.name}.`,
+        detail: `${reason}. Impact velocity: ${aiMission.cruisingSpeedKmH} km/h over ${Math.round(aiMission.totalDistanceKm).toLocaleString()} km.`,
+        timestamp: new Date().toISOString(),
+        timeAgo: 'Just now',
+        severity: 'critical',
+        source: 'AIR DEFENSE RADAR',
+        isRead: false,
+      },
+      ...n.slice(0, 59),
+    ]);
+  };
+
+  const launchAiCounterStrikeRef = useRef(launchAiCounterStrike);
+  useEffect(() => {
+    launchAiCounterStrikeRef.current = launchAiCounterStrike;
+  });
+
+  const scheduleAiRetaliation = (countryCode: string, reason: string, delayMs = 3500) => {
+    const timer = window.setTimeout(() => {
+      aiStrikeTimersRef.current = aiStrikeTimersRef.current.filter((id) => id !== timer);
+      launchAiCounterStrikeRef.current(countryCode, reason);
+    }, delayMs);
+    aiStrikeTimersRef.current.push(timer);
+  };
+
+  // Periodic AI warfare loop: warring nations launch coordinated strikes from surviving bases
+  useEffect(() => {
+    if (showSplash) return;
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      const dip = diplomacyStateRef.current;
+      const now = Date.now();
+      const warringCodes = Object.entries(dip.wars)
+        .filter(([code, active]) => active && (dip.ceasefireUntil[code] || 0) <= now)
+        .map(([code]) => code);
+      if (warringCodes.length === 0) return;
+
+      const activeAiCount = activeMissionsRef.current.filter(
+        (m) => m.isAiMission && m.status !== 'completed'
+      ).length;
+      if (activeAiCount >= 2) return;
+
+      const chosen = warringCodes[Math.floor(Math.random() * warringCodes.length)];
+      launchAiCounterStrikeRef.current(chosen, 'Ongoing wartime offensive from foreign command');
+    }, 25000);
+
+    return () => clearInterval(interval);
+  }, [showSplash]);
+
+  // Trade contract revenue payout tick (every 30s pays 50% of active peaceful trade profit/min)
+  useEffect(() => {
+    if (showSplash) return;
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      const dip = diplomacyStateRef.current;
+      let totalHalfMin = 0;
+      Object.entries(dip.tradeDeals).forEach(([code, deals]) => {
+        if (dip.wars[code]) return;
+        for (const d of deals) {
+          totalHalfMin += d.profitPerMin * 0.5;
+        }
+      });
+      if (totalHalfMin > 0) {
+        handleRewardMoney(Math.round(totalHalfMin));
+      }
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [showSplash]);
 
   // =========================================================================
   // MISSION OPERATIONS HANDLERS: Launch, Halt, Resume, Abort
@@ -727,6 +1164,7 @@ export default function App() {
     targetLat: number;
     targetLng: number;
     targetName?: string;
+    isAiMission?: boolean;
   }) => {
     const newMission = createMission(missionData);
     setActiveMissions((prev) => {
@@ -736,13 +1174,14 @@ export default function App() {
     });
 
     const isStrike = missionData.type === 'strike';
+    const launchStyle = getMissionLineColor(newMission, selectedCountryRef.current.code, diplomacyStateRef.current);
     setNotifications((n) => [
       {
         id: `launch-${Date.now()}`,
         category: 'military',
         title: isStrike ? 'STRIKE SORTIE LAUNCHED' : 'CONVOY DEPLOYED',
-        summary: `${missionData.units.reduce((s, u) => s + u.count, 0)} units deployed en-route to [${missionData.targetLat.toFixed(2)}, ${missionData.targetLng.toFixed(2)}].`,
-        detail: `Vector visual: ${isStrike ? 'RED ATTACK VECTOR' : 'WHITE TRANSIT LINE'}. Tracking real-world speed & distance telemetry.`,
+        summary: `${missionData.units.reduce((s, u) => s + u.count, 0)} units en-route to [${missionData.targetLat.toFixed(2)}, ${missionData.targetLng.toFixed(2)}] — ETA ${formatDurationEta(newMission.durationMs)}.`,
+        detail: `Vector: ${launchStyle.label} (${isStrike ? 'BLUE STRIKE LINE' : 'WHITE FRIENDLY LINE'}). Speed: ${newMission.cruisingSpeedKmH} km/h (5x real-time). Strength: ${newMission.strength ?? 0}/${newMission.maxStrength ?? 0} (100%).`,
         timestamp: new Date().toISOString(),
         timeAgo: 'Just now',
         severity: isStrike ? 'critical' : 'info',
@@ -751,6 +1190,80 @@ export default function App() {
       },
       ...n,
     ]);
+
+    // If player attacks a foreign nation's structure, base, or city, trigger diplomatic war & AI retaliation
+    if (isStrike && !missionData.isAiMission) {
+      const playerCode = selectedCountryRef.current.code.toUpperCase();
+      let provokedCode: string | null = null;
+
+      const hitStruct = placedStructuresRef.current.find(
+        (s) =>
+          s.ownerCountryCode.toUpperCase() !== playerCode &&
+          calculateHaversineDistanceKm(missionData.targetLat, missionData.targetLng, s.lat, s.lng) <= 35
+      );
+      if (hitStruct) {
+        provokedCode = hitStruct.ownerCountryCode.toUpperCase();
+      }
+
+      if (!provokedCode) {
+        let bestBaseDist = 250;
+        for (const b of allBasesRef.current) {
+          if (b.countryCode.toUpperCase() === playerCode) continue;
+          if (getBaseIntegrity(b, baseIntegrityRef.current).destroyed) continue;
+          const d = calculateHaversineDistanceKm(missionData.targetLat, missionData.targetLng, b.lat, b.lng);
+          if (d <= bestBaseDist) {
+            bestBaseDist = d;
+            provokedCode = b.countryCode.toUpperCase();
+          }
+        }
+      }
+
+      if (provokedCode && provokedCode !== playerCode) {
+        const currentDip = diplomacyStateRef.current;
+        const alreadyAtWar = Boolean(currentDip.wars[provokedCode]);
+        const prevRel = currentDip.relations[provokedCode] ?? 50;
+        const nextRel = Math.max(0, prevRel - 20);
+        const nextTreaties = { ...currentDip.treaties };
+        delete nextTreaties[provokedCode];
+        const nextCeasefires = { ...currentDip.ceasefireUntil };
+        delete nextCeasefires[provokedCode];
+
+        const nextDip: DiplomacyState = {
+          ...currentDip,
+          relations: { ...currentDip.relations, [provokedCode]: nextRel },
+          wars: { ...currentDip.wars, [provokedCode]: true },
+          treaties: nextTreaties,
+          ceasefireUntil: nextCeasefires,
+        };
+        handleUpdateDiplomacy(nextDip);
+
+        const targetCountryName =
+          COUNTRIES.find((c) => c.code.toUpperCase() === provokedCode)?.name || provokedCode;
+
+        if (!alreadyAtWar) {
+          setNotifications((n) => [
+            {
+              id: `dip-war-${Date.now()}-${provokedCode}`,
+              category: 'external',
+              title: `WAR DECLARED — ${targetCountryName.toUpperCase()}`,
+              summary: `Your strike provoked ${targetCountryName}. Any treaty is void and relations fell to ${nextRel}%.`,
+              detail: `${targetCountryName} High Command has scrambled its military bases to launch a retaliatory counter-strike.`,
+              timestamp: new Date().toISOString(),
+              timeAgo: 'Just now',
+              severity: 'critical',
+              source: 'DIPLOMACY DESK',
+              isRead: false,
+            },
+            ...n.slice(0, 59),
+          ]);
+        }
+        scheduleAiRetaliation(
+          provokedCode,
+          `Retaliating against strike near ${missionData.targetName || 'sovereign territory'}`,
+          4000
+        );
+      }
+    }
   };
 
   const handleHaltMission = (missionId: string) => {
@@ -794,19 +1307,20 @@ export default function App() {
   };
 
   const handleAbortMission = (missionId: string) => {
-    const missionToAbort = activeMissions.find((m) => m.id === missionId);
+    const missionToAbort = activeMissionsRef.current.find((m) => m.id === missionId);
     const updated = abortMission(missionId);
     setActiveMissions(updated);
 
     if (missionToAbort) {
-      const allBases = getAllMilitaryBases();
-      const homeBase = allBases.find((b) => b.id === missionToAbort.baseId);
+      const latestBases = getAllMilitaryBases();
+      const homeBase = latestBases.find((b) => b.id === missionToAbort.baseId);
       if (homeBase) {
         const restoredUnits = homeBase.units.map((u) => {
           const sent = missionToAbort.units.find((mu) => mu.unitId === u.id);
           return sent ? { ...u, count: u.count + sent.count } : u;
         });
         updateBaseGarrison(homeBase.id, restoredUnits);
+        setBasesVersion((v) => v + 1);
       }
     }
 
@@ -827,186 +1341,769 @@ export default function App() {
     ]);
   };
 
-  // Live gradual unit movement update loop (real-world speed & km calculations)
+  // Live gradual unit movement update loop:
+  // - Only runs when there is at least one active mission (0% CPU when idle!)
+  // - Moves Leaflet markers in-place via setLatLng & transform without rebuilding DOM or clearing layers!
+  // - Throttles React HUD state sync to ~2Hz and localStorage writes to ~0.5Hz to eliminate lag.
+  const hasActiveMovingMission = activeMissions.some(
+    (m) => m.status === 'active' || m.status === 'fighting' || m.status === 'returning'
+  );
   useEffect(() => {
+    if (!hasActiveMovingMission) return;
+
+    const FIGHT_DURATION_MS = 10_000;
+    let rafTicks = 0;
     const interval = setInterval(() => {
-      setActiveMissions((prev) => {
-        if (!prev || prev.length === 0) return prev;
+      if (document.hidden) return;
+      rafTicks++;
 
-        const now = Date.now();
-        let changed = false;
+      const current = activeMissionsRef.current;
+      if (!current || current.length === 0) return;
 
-        const next = prev.map((m) => {
-          if (m.status !== 'active') return m;
+      const now = Date.now();
+      let anyStatusChanged = false;
+      let anyMoved = false;
+      const unitDamagePending: Record<string, number> = {};
 
-          changed = true;
-          const currentElapsed = (now - m.startTime) + m.elapsedMs;
-          const progress = Math.min(1.0, currentElapsed / m.durationMs);
+      const next = current.map((m) => {
+        // 1) FIGHTING PHASE (~10s live battle animation at target before returning non-troop units)
+        if (m.status === 'fighting') {
+          anyMoved = true;
+          const fightStart = m.fightStartTime ?? now;
+          const fightDur = m.fightDurationMs ?? FIGHT_DURATION_MS;
+          const fightElapsed = now - fightStart;
+          const remainingSec = Math.max(0, Math.ceil((fightDur - fightElapsed) / 1000));
 
-          const nextCoord = interpolateCoordinates(
-            m.startLat,
-            m.startLng,
-            m.targetLat,
-            m.targetLng,
-            progress
-          );
-          const headingDeg = calculateBearingDegrees(
-            m.currentLat,
-            m.currentLng,
-            m.targetLat,
-            m.targetLng
-          );
+          const handle = missionHandlesRef.current.get(m.id);
+          const timerEl = handle?.targetMarker?.getElement()?.querySelector('.fight-timer') as HTMLElement | null;
+          if (timerEl) {
+            timerEl.textContent = `${remainingSec}s`;
+          }
 
-          if (progress >= 1.0) {
-            // Completed
-            const isStrike = m.type === 'strike';
-            if (isStrike) {
+          if (fightElapsed >= fightDur) {
+            anyStatusChanged = true;
+            const returningUnits =
+              m.returningUnits ?? m.units.filter((u) => u.category !== 'infantry');
+
+            if (returningUnits.length > 0) {
+              const returnHeading = calculateBearingDegrees(
+                m.targetLat,
+                m.targetLng,
+                m.startLat,
+                m.startLng
+              );
+              const primaryReturnCat = returningUnits[0].category;
+              const returnDurationMs = calculateGameTravelDurationMs(
+                m.totalDistanceKm,
+                primaryReturnCat,
+                m.cruisingSpeedKmH
+              );
+              const returningCount = returningUnits.reduce((s, u) => s + u.count, 0);
+              const troopsLeft = m.units
+                .filter((u) => u.category === 'infantry')
+                .reduce((s, u) => s + u.count, 0);
+
               setNotifications((n) => [
                 {
-                  id: `impact-${Date.now()}`,
+                  id: `rtb-${Date.now()}-${m.id.slice(-4)}`,
                   category: 'military',
-                  title: 'DETONATION CONFIRMED',
-                  summary: `Kinetic strike impact confirmed at target coordinates [${m.targetLat.toFixed(2)}, ${m.targetLng.toFixed(2)}].`,
-                  detail: `Payload delivered against target ${m.targetName || 'sector'}.`,
-                  timestamp: new Date().toISOString(),
-                  timeAgo: 'Just now',
-                  severity: 'critical',
-                  source: 'STRIKE COMMAND',
-                  isRead: false,
-                },
-                ...n,
-              ]);
-            } else {
-              setNotifications((n) => [
-                {
-                  id: `deployed-${Date.now()}`,
-                  category: 'military',
-                  title: 'EXPEDITIONARY GARRISON DEPLOYED',
-                  summary: `Convoy established defensive outpost at planetary coordinates [${m.targetLat.toFixed(2)}, ${m.targetLng.toFixed(2)}].`,
-                  detail: `${m.units.reduce((s, u) => s + u.count, 0)} units deployed successfully to ${m.targetName || 'sector'}.`,
+                  title: 'UNITS RETURNING TO BASE',
+                  summary: `${returningCount} unit(s) disengaging from battle and returning to ${m.baseName}.`,
+                  detail:
+                    troopsLeft > 0
+                      ? `${returningUnits.map((u) => `${u.count}x ${u.name}`).join(', ')} returning to base. ${troopsLeft}x ground troops did not return.`
+                      : `${returningUnits.map((u) => `${u.count}x ${u.name}`).join(', ')} returning to base.`,
                   timestamp: new Date().toISOString(),
                   timeAgo: 'Just now',
                   severity: 'info',
-                  source: 'EXPEDITIONARY COMMAND',
+                  source: 'STRIKE COMMAND',
                   isRead: false,
                 },
-                ...n,
+                ...n.slice(0, 59),
               ]);
+
+              return {
+                ...m,
+                status: 'returning' as const,
+                primaryCategory: primaryReturnCat,
+                returningUnits,
+                returnStartTime: now,
+                returnDurationMs,
+                progress: 0,
+                currentLat: m.targetLat,
+                currentLng: m.targetLng,
+                headingDeg: returnHeading,
+              };
             }
+
+            // Only infantry/troops were sent — they do not return to base
+            setNotifications((n) => [
+              {
+                id: `fight-done-${Date.now()}-${m.id.slice(-4)}`,
+                category: 'military',
+                title: 'BATTLE CONCLUDED',
+                summary: `Ground troops completed engagement at ${m.targetName || 'target sector'}.`,
+                detail: 'Infantry forces remain committed in the combat sector and do not return to base.',
+                timestamp: new Date().toISOString(),
+                timeAgo: 'Just now',
+                severity: 'info',
+                source: 'STRIKE COMMAND',
+                isRead: false,
+              },
+              ...n.slice(0, 59),
+            ]);
 
             return {
               ...m,
+              status: 'completed' as const,
               progress: 1.0,
               currentLat: m.targetLat,
               currentLng: m.targetLng,
-              status: 'completed' as const,
             };
           }
 
           return {
             ...m,
-            progress,
+            progress: Math.min(1, fightElapsed / fightDur),
+          };
+        }
+
+        // 2) RETURNING PHASE (every unit apart from troops flies/drives back to home base)
+        if (m.status === 'returning') {
+          anyMoved = true;
+          const retStart = m.returnStartTime ?? now;
+          const retDur = m.returnDurationMs ?? Math.max(8000, Math.round(m.durationMs * 0.75));
+          const retProgress = Math.min(1.0, (now - retStart) / retDur);
+
+          const nextCoord = interpolateCoordinates(
+            m.targetLat,
+            m.targetLng,
+            m.startLat,
+            m.startLng,
+            retProgress
+          );
+          const headingDeg = calculateBearingDegrees(
+            m.currentLat,
+            m.currentLng,
+            m.startLat,
+            m.startLng
+          );
+
+          const handle = missionHandlesRef.current.get(m.id);
+          if (handle?.unitMarker) {
+            handle.unitMarker.setLatLng([nextCoord.lat, nextCoord.lng]);
+            const el = handle.unitMarker.getElement();
+            const rotator = el?.querySelector('.unit-rotator') as HTMLElement | null;
+            if (rotator) {
+              rotator.style.transform = `rotate(${headingDeg}deg)`;
+            }
+          }
+
+          if (retProgress >= 1.0) {
+            anyStatusChanged = true;
+            const returningUnits =
+              m.returningUnits ?? m.units.filter((u) => u.category !== 'infantry');
+
+            if (!m.isAiMission && !m.unitsRestored && returningUnits.length > 0) {
+              const latestBases = getAllMilitaryBases();
+              const homeBase = latestBases.find((b) => b.id === m.baseId);
+              if (homeBase) {
+                const restoredUnits = homeBase.units.map((u) => {
+                  const back = returningUnits.find((ru) => ru.unitId === u.id);
+                  return back ? { ...u, count: u.count + back.count } : u;
+                });
+                updateBaseGarrison(homeBase.id, restoredUnits);
+                setBasesVersion((v) => v + 1);
+              }
+
+              setNotifications((n) => [
+                {
+                  id: `returned-${Date.now()}-${m.id.slice(-4)}`,
+                  category: 'military',
+                  title: 'SQUADRON RETURNED HOME',
+                  summary: `${returningUnits.reduce((s, u) => s + u.count, 0)} unit(s) safely back at ${m.baseName}.`,
+                  detail: `Restored to base garrison: ${returningUnits
+                    .map((u) => `${u.count}x ${u.name}`)
+                    .join(', ')}.`,
+                  timestamp: new Date().toISOString(),
+                  timeAgo: 'Just now',
+                  severity: 'info',
+                  source: 'BASE COMMAND',
+                  isRead: false,
+                },
+                ...n.slice(0, 59),
+              ]);
+            }
+
+            return {
+              ...m,
+              status: 'completed' as const,
+              progress: 1.0,
+              currentLat: m.startLat,
+              currentLng: m.startLng,
+              unitsRestored: true,
+            };
+          }
+
+          return {
+            ...m,
+            progress: retProgress,
             currentLat: nextCoord.lat,
             currentLng: nextCoord.lng,
             headingDeg,
           };
-        });
-
-        if (changed) {
-          saveActiveMissions(next);
         }
-        return next;
+
+        // 3) ACTIVE OUTBOUND PHASE
+        if (m.status !== 'active') return m;
+
+        anyMoved = true;
+        const currentElapsed = (now - m.startTime) + m.elapsedMs;
+        const progress = Math.min(1.0, currentElapsed / m.durationMs);
+
+        const nextCoord = interpolateCoordinates(
+          m.startLat,
+          m.startLng,
+          m.targetLat,
+          m.targetLng,
+          progress
+        );
+        const headingDeg = calculateBearingDegrees(
+          m.currentLat,
+          m.currentLng,
+          m.targetLat,
+          m.targetLng
+        );
+
+        // Update Leaflet marker position & rotation directly in DOM (zero React re-render, zero SVG rebuild!)
+        const handle = missionHandlesRef.current.get(m.id);
+        if (handle?.unitMarker) {
+          handle.unitMarker.setLatLng([nextCoord.lat, nextCoord.lng]);
+          const el = handle.unitMarker.getElement();
+          const rotator = el?.querySelector('.unit-rotator') as HTMLElement | null;
+          if (rotator) {
+            rotator.style.transform = `rotate(${headingDeg}deg)`;
+          }
+        }
+
+        if (progress >= 1.0) {
+          anyStatusChanged = true;
+          const isStrike = m.type === 'strike';
+
+          let strikeDetailText = isStrike
+            ? `Payload delivered against target ${m.targetName || 'sector'}.`
+            : `${m.units.reduce((s, u) => s + u.count, 0)} units deployed to ${m.targetName || 'sector'}.`;
+
+          if (isStrike) {
+            const dmg = computeMissionStrikeDamage(m.units);
+            const hitSummaries: string[] = [];
+
+            // A) Damage placed buildings/infrastructure (disappears at 0 strength)
+            if (placedStructuresRef.current.length > 0) {
+              const result = damageStructuresAtCoordinate(
+                placedStructuresRef.current,
+                m.targetLat,
+                m.targetLng,
+                dmg,
+                28
+              );
+
+              if (result.hits.length > 0) {
+                placedStructuresRef.current = result.updated;
+                savePlacedStructures(result.updated);
+                setPlacedStructures(result.updated);
+
+                for (const h of result.hits) {
+                  const condPct = computeConditionPercent(h.structure.hp, h.structure.maxHp);
+                  hitSummaries.push(
+                    h.becameDestroyed
+                      ? `${h.structure.name} DESTROYED & REMOVED`
+                      : `${h.structure.name} -${h.damageDealt} STR (${condPct}%, ${h.structure.hp}/${h.structure.maxHp})`
+                  );
+                }
+              }
+            }
+
+            // B) Damage enemy military bases (disappears from map at 0 strength)
+            const baseHitResult = damageBasesAtCoordinate(
+              allBasesRef.current,
+              baseIntegrityRef.current,
+              m.targetLat,
+              m.targetLng,
+              dmg,
+              m.countryCode,
+              35
+            );
+            if (baseHitResult.hits.length > 0) {
+              baseIntegrityRef.current = baseHitResult.updatedMap;
+              saveBaseIntegrityMap(baseHitResult.updatedMap);
+              setBaseIntegrityMap(baseHitResult.updatedMap);
+
+              const destroyedIds = new Set(
+                baseHitResult.hits.filter((h) => h.destroyed).map((h) => h.base.id)
+              );
+              if (destroyedIds.size > 0) {
+                setSelectedBase((cur) => (cur && destroyedIds.has(cur.id) ? null : cur));
+              }
+
+              for (const h of baseHitResult.hits) {
+                hitSummaries.push(
+                  h.destroyed
+                    ? `${h.base.name} DESTROYED & REMOVED`
+                    : `${h.base.name} -${h.damageDealt} STR (${h.condition}%, ${h.strength}/${h.maxStrength})`
+                );
+              }
+            }
+
+            // C) Damage enemy open military units near impact (removed at 0 strength)
+            for (const other of current) {
+              if (other.id === m.id) continue;
+              if (other.countryCode.toUpperCase() === m.countryCode.toUpperCase()) continue;
+              if (
+                other.status !== 'active' &&
+                other.status !== 'halted' &&
+                other.status !== 'fighting'
+              ) {
+                continue;
+              }
+              const dist = calculateHaversineDistanceKm(
+                m.targetLat,
+                m.targetLng,
+                other.currentLat,
+                other.currentLng
+              );
+              if (dist <= 35) {
+                unitDamagePending[other.id] = (unitDamagePending[other.id] || 0) + dmg;
+                const curStr = other.strength ?? other.maxStrength ?? 500;
+                const maxStr = other.maxStrength ?? 500;
+                const remStr = Math.max(0, curStr - dmg);
+                const cond = computeConditionPercent(remStr, maxStr);
+                hitSummaries.push(
+                  remStr <= 0
+                    ? `Enemy Unit (${other.baseName}) DESTROYED`
+                    : `Enemy Unit -${dmg} STR (${cond}%, ${remStr}/${maxStr})`
+                );
+              }
+            }
+
+            if (hitSummaries.length > 0) {
+              strikeDetailText = `Direct strike damage: ${hitSummaries.join('; ')}.`;
+            }
+          }
+
+          if (isStrike) {
+            const returningUnits = m.units.filter((u) => u.category !== 'infantry');
+            setNotifications((n) => [
+              {
+                id: `fight-${Date.now()}-${m.id.slice(-4)}`,
+                category: 'military',
+                title: 'BATTLE ENGAGED (10s)',
+                summary: `${m.targetName || 'Target sector'}: combat underway. ${strikeDetailText}`,
+                detail:
+                  returningUnits.length > 0
+                    ? `After ~10s of combat, ${returningUnits
+                        .reduce((s, u) => s + u.count, 0)} non-troop unit(s) will return to ${m.baseName}.`
+                    : 'Ground troops engaged in sector.',
+                timestamp: new Date().toISOString(),
+                timeAgo: 'Just now',
+                severity: 'critical',
+                source: 'STRIKE COMMAND',
+                isRead: false,
+              },
+              ...n.slice(0, 59),
+            ]);
+
+            return {
+              ...m,
+              progress: 0,
+              currentLat: m.targetLat,
+              currentLng: m.targetLng,
+              status: 'fighting' as const,
+              fightStartTime: now,
+              fightDurationMs: FIGHT_DURATION_MS,
+              returningUnits,
+            };
+          }
+
+          setNotifications((n) => [
+            {
+              id: `deployed-${Date.now()}`,
+              category: 'military',
+              title: 'EXPEDITIONARY GARRISON DEPLOYED',
+              summary: `Convoy established outpost at [${m.targetLat.toFixed(2)}, ${m.targetLng.toFixed(2)}].`,
+              detail: strikeDetailText,
+              timestamp: new Date().toISOString(),
+              timeAgo: 'Just now',
+              severity: 'info',
+              source: 'EXPEDITIONARY COMMAND',
+              isRead: false,
+            },
+            ...n.slice(0, 59),
+          ]);
+
+          return {
+            ...m,
+            progress: 1.0,
+            currentLat: m.targetLat,
+            currentLng: m.targetLng,
+            status: 'completed' as const,
+          };
+        }
+
+        return {
+          ...m,
+          progress,
+          currentLat: nextCoord.lat,
+          currentLng: nextCoord.lng,
+          headingDeg,
+        };
       });
-    }, 80);
+
+      if (!anyMoved) return;
+
+      // Apply pending splash damage to open enemy military units & remove destroyed ones (0 STR)
+      const finalMissions =
+        Object.keys(unitDamagePending).length === 0
+          ? next
+          : next
+              .map((m) => {
+                const dmgTaken = unitDamagePending[m.id];
+                if (!dmgTaken) return m;
+                const maxStr = m.maxStrength ?? 500;
+                const curStr = m.strength ?? maxStr;
+                const nextStr = Math.max(0, curStr - dmgTaken);
+                if (nextStr <= 0) return null;
+                return {
+                  ...m,
+                  strength: nextStr,
+                  maxStrength: maxStr,
+                  condition: computeConditionPercent(nextStr, maxStr),
+                };
+              })
+              .filter((m): m is ActiveMission => m !== null);
+
+      activeMissionsRef.current = finalMissions;
+
+      // Only persist to localStorage on status change or every ~2s (not every frame!)
+      if (anyStatusChanged || now - lastMissionSaveRef.current > 2000) {
+        saveActiveMissions(finalMissions);
+        lastMissionSaveRef.current = now;
+      }
+
+      // Sync React state for HUD progress bars at ~2Hz or immediately on completion
+      if (anyStatusChanged || rafTicks % 4 === 0) {
+        setActiveMissions(finalMissions);
+      }
+    }, 125);
 
     return () => clearInterval(interval);
-  }, []);
+  }, [hasActiveMovingMission]);
 
-  // Render active missions on Leaflet map:
-  // - Trajectory paths: White line for Deploy, Red line for Strike
-  // - Moving unit markers: satellite/side-tilted view, illuminating fire rocket line for missiles, speed km/h
-  // - Impacts: detonation explosion or deployed outpost
+  // Reconcile surviving military bases on map (bases hitting 0 strength disappear from map)
+  useEffect(() => {
+    const layer = basesLayerGroupRef.current;
+    if (!layer || !mapInstanceRef.current) return;
+
+    const handles = baseHandlesRef.current;
+    const survivingBases = allBases.filter(
+      (b) => !getBaseIntegrity(b, baseIntegrityMap).destroyed
+    );
+    const validIds = new Set(survivingBases.map((b) => b.id));
+
+    for (const [id, handle] of handles.entries()) {
+      if (!validIds.has(id)) {
+        layer.removeLayer(handle.marker);
+        handles.delete(id);
+      }
+    }
+
+    survivingBases.forEach((base) => {
+      const integrity = getBaseIntegrity(base, baseIntegrityMap);
+      const signature = `${integrity.strength}-${integrity.maxStrength}-${base.lat}-${base.lng}`;
+      const existing = handles.get(base.id);
+      if (existing && existing.signature === signature) return;
+
+      if (existing) {
+        layer.removeLayer(existing.marker);
+      }
+
+      const baseMarker = L.marker([base.lat, base.lng], {
+        icon: createMilitaryBaseIcon(base, integrity),
+        zIndexOffset: 500,
+      }).addTo(layer);
+
+      baseMarker.on('click', (e: L.LeafletMouseEvent) => {
+        if (isPinpointActiveRef.current) {
+          L.DomEvent.stopPropagation(e);
+          pinCoordinateAtRef.current(e.latlng.lat, e.latlng.lng);
+          return;
+        }
+        setSelectedBase(base);
+      });
+
+      handles.set(base.id, { marker: baseMarker, signature });
+    });
+  }, [allBases, baseIntegrityMap]);
+
+  // Reconcile live constructed industries/buildings on the Leaflet satellite map
+  useEffect(() => {
+    const layer = structuresLayerGroupRef.current;
+    if (!layer || !mapInstanceRef.current) return;
+
+    const handles = structureHandlesRef.current;
+    const validIds = new Set(placedStructures.map((s) => s.id));
+
+    for (const [id, handle] of handles.entries()) {
+      if (!validIds.has(id)) {
+        layer.removeLayer(handle.marker);
+        handles.delete(id);
+      }
+    }
+
+    placedStructures.forEach((s) => {
+      const signature = `${s.hp}-${s.maxHp}-${s.status}-${s.lat}-${s.lng}`;
+      const existing = handles.get(s.id);
+      if (existing && existing.signature === signature) return;
+
+      if (existing) {
+        layer.removeLayer(existing.marker);
+      }
+
+      const marker = L.marker([s.lat, s.lng], {
+        icon: createStructureMapIcon(s),
+        zIndexOffset: 620,
+      }).addTo(layer);
+
+      const hpPct = computeConditionPercent(s.hp, s.maxHp);
+      const statusColor =
+        s.status === 'operational'
+          ? '#10b981'
+          : s.status === 'damaged'
+          ? '#f59e0b'
+          : '#ef4444';
+
+      const popupEl = document.createElement('div');
+      popupEl.style.fontFamily = 'monospace';
+      popupEl.style.fontSize = '11px';
+      popupEl.style.color = '#18181b';
+      popupEl.style.minWidth = '220px';
+      popupEl.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+          <strong style="font-size:12px;color:#09090b;">${s.name}</strong>
+          <span style="font-size:9px;font-weight:800;text-transform:uppercase;color:${statusColor};">${s.status}</span>
+        </div>
+        <div style="font-size:10px;color:#52525b;margin-bottom:4px;">
+          ${s.ownerCountryName}${s.cityName ? ` • ${s.cityName}` : ''}
+        </div>
+        <div style="font-size:10px;color:#0f172a;background:#f4f4f5;padding:4px 6px;border-radius:4px;border:1px solid #e4e4e7;margin-bottom:5px;user-select:all;">
+          ${s.dms}
+        </div>
+        <div style="font-size:10px;color:#3f3f46;margin-bottom:4px;">
+          Condition: <strong>${hpPct}%</strong> • Strength: <strong>${s.hp}/${s.maxHp}</strong>
+        </div>
+        <div style="width:100%;height:5px;background:#e4e4e7;border-radius:3px;overflow:hidden;margin-bottom:6px;">
+          <div style="width:${hpPct}%;height:100%;background:${statusColor};"></div>
+        </div>
+        <div style="font-size:10px;color:#52525b;margin-bottom:6px;">
+          ${s.productionLabel}
+        </div>
+        <div style="display:flex;gap:4px;">
+          <button data-action="copy" style="flex:1;padding:4px 6px;border:none;border-radius:4px;background:#27272a;color:#fff;font-size:10px;font-weight:700;cursor:pointer;">Copy Coord</button>
+          <button data-action="attack" style="flex:1;padding:4px 6px;border:none;border-radius:4px;background:#dc2626;color:#fff;font-size:10px;font-weight:700;cursor:pointer;">Attack</button>
+          ${
+            s.hp < s.maxHp
+              ? `<button data-action="repair" style="padding:4px 6px;border:none;border-radius:4px;background:#059669;color:#fff;font-size:10px;font-weight:700;cursor:pointer;">Repair</button>`
+              : ''
+          }
+        </div>
+      `;
+
+      popupEl.querySelector('[data-action="copy"]')?.addEventListener('click', () => {
+        handleCopyCoordinate(s.dms);
+      });
+      popupEl.querySelector('[data-action="attack"]')?.addEventListener('click', () => {
+        const playerBase = allBases.find(
+          (b) => b.countryCode.toUpperCase() === selectedCountry.code.toUpperCase()
+        );
+        setInitialBaseTargetCoord({ lat: s.lat, lng: s.lng, name: s.name });
+        if (playerBase) setSelectedBase(playerBase);
+      });
+      popupEl.querySelector('[data-action="repair"]')?.addEventListener('click', () => {
+        const repairCost = Math.max(2000000, Math.round(((s.maxHp - s.hp) / s.maxHp) * 18000000));
+        setPlacedStructures((prev) => {
+          const next = repairStructureInList(prev, s.id);
+          savePlacedStructures(next);
+          return next;
+        });
+        handleDeductMoney(repairCost);
+        handleAddNotification('Facility Repaired', `${s.name} restored to 100% condition.`);
+      });
+
+      // Open popup manually on click ONLY when pinpoint mode is OFF so pinpoint drops anywhere cleanly
+      marker.on('click', (e: L.LeafletMouseEvent) => {
+        if (isPinpointActiveRef.current) {
+          L.DomEvent.stopPropagation(e);
+          marker.closePopup();
+          mapInstanceRef.current?.closePopup();
+          pinCoordinateAtRef.current(e.latlng.lat, e.latlng.lng);
+          return;
+        }
+        if (!marker.getPopup()) {
+          marker.bindPopup(popupEl, { maxWidth: 270 });
+        }
+        marker.openPopup();
+      });
+
+      handles.set(s.id, { marker, signature });
+    });
+  }, [placedStructures, allBases, selectedCountry.code]);
+
+  // Zero-rebuild Leaflet mission layer reconciliation:
+  // Only creates/removes/replaces layers when missions are added, removed, or change status.
   useEffect(() => {
     const layer = missionsLayerGroupRef.current;
     if (!layer || !mapInstanceRef.current) return;
 
-    layer.clearLayers();
+    const handles = missionHandlesRef.current;
+    const activeIds = new Set(activeMissions.map((m) => m.id));
 
+    // Remove deleted/aborted mission layers
+    for (const [id, handle] of handles.entries()) {
+      if (!activeIds.has(id)) {
+        if (handle.glowLine) layer.removeLayer(handle.glowLine);
+        if (handle.coreLine) layer.removeLayer(handle.coreLine);
+        if (handle.targetMarker) layer.removeLayer(handle.targetMarker);
+        if (handle.unitMarker) layer.removeLayer(handle.unitMarker);
+        handles.delete(id);
+      }
+    }
+
+    // Create or update changed missions without destroying existing markers
     activeMissions.forEach((m) => {
       const isStrike = m.type === 'strike';
       const isCompleted = m.status === 'completed';
+      const lineStyle = getMissionLineColor(m, selectedCountry.code, diplomacyState);
+      const existing = handles.get(m.id);
+      const currentCond = m.condition ?? 100;
 
-      // 1. Trajectory lines
-      // "if moving to a location it is a white will if attacking it is a red line leading to destination"
-      const coreColor = isStrike ? '#ef4444' : '#ffffff';
-      const glowColor = isStrike ? '#dc2626' : '#ffffff';
-
-      // Outer glow polyline
-      L.polyline(
-        [
-          [m.startLat, m.startLng],
-          [m.targetLat, m.targetLng],
-        ],
-        {
-          color: glowColor,
-          weight: isStrike ? 7 : 6,
-          opacity: 0.25,
+      // Completed strikes: STOP the attack line and explosive effect completely!
+      if (isCompleted && isStrike) {
+        if (existing) {
+          if (existing.glowLine) layer.removeLayer(existing.glowLine);
+          if (existing.coreLine) layer.removeLayer(existing.coreLine);
+          if (existing.targetMarker) layer.removeLayer(existing.targetMarker);
+          if (existing.unitMarker) layer.removeLayer(existing.unitMarker);
+          handles.delete(m.id);
         }
-      ).addTo(layer);
+        return;
+      }
 
-      // Core trajectory polyline
-      L.polyline(
-        [
-          [m.startLat, m.startLng],
-          [m.targetLat, m.targetLng],
-        ],
-        {
-          color: coreColor,
-          weight: 3.5,
-          opacity: 0.95,
-          dashArray: isStrike ? '8, 6' : '6, 8',
+      if (
+        existing &&
+        existing.status === m.status &&
+        existing.type === m.type &&
+        existing.isCompleted === isCompleted &&
+        existing.condition === currentCond &&
+        existing.lineColor === lineStyle.color
+      ) {
+        // Keep marker synced gently without recreating DOM nodes
+        if (existing.unitMarker) {
+          existing.unitMarker.setLatLng([m.currentLat, m.currentLng]);
+          const el = existing.unitMarker.getElement();
+          const rotator = el?.querySelector('.unit-rotator') as HTMLElement | null;
+          if (rotator) {
+            rotator.style.transform = `rotate(${m.headingDeg}deg)`;
+          }
         }
-      ).addTo(layer);
+        return;
+      }
 
-      // 2. Target coordinates marker
-      if (isCompleted) {
-        if (isStrike) {
-          L.marker([m.targetLat, m.targetLng], {
-            icon: createStrikeImpactIcon(),
-            zIndexOffset: 1200,
-          }).addTo(layer);
-        } else {
-          L.marker([m.targetLat, m.targetLng], {
-            icon: createDeployedOutpostIcon(m.units[0]?.name || 'Garrison'),
-            zIndexOffset: 800,
-          }).addTo(layer);
-        }
+      // Status, completion, condition, or diplomatic color changed: rebuild just this mission
+      if (existing) {
+        if (existing.glowLine) layer.removeLayer(existing.glowLine);
+        if (existing.coreLine) layer.removeLayer(existing.coreLine);
+        if (existing.targetMarker) layer.removeLayer(existing.targetMarker);
+        if (existing.unitMarker) layer.removeLayer(existing.unitMarker);
+      }
+
+      const isReturning = m.status === 'returning';
+      const isFighting = m.status === 'fighting';
+
+      let glowLine: L.Polyline | undefined;
+      let coreLine: L.Polyline | undefined;
+      let targetMarker: L.Marker | undefined;
+      let unitMarker: L.Marker | undefined;
+
+      // Draw movement vector line only while active, halted, fighting, or returning
+      if (!isCompleted) {
+        const lineStart: [number, number] = isReturning
+          ? [m.targetLat, m.targetLng]
+          : [m.startLat, m.startLng];
+        const lineEnd: [number, number] = isReturning
+          ? [m.startLat, m.startLng]
+          : [m.targetLat, m.targetLng];
+
+        glowLine = L.polyline([lineStart, lineEnd], {
+          color: lineStyle.glow,
+          weight: isStrike && !isReturning ? 6 : 4,
+          opacity: isReturning ? 0.16 : 0.24,
+        }).addTo(layer);
+
+        coreLine = L.polyline([lineStart, lineEnd], {
+          color: lineStyle.color,
+          weight: isStrike && !isReturning ? 3 : 2.5,
+          opacity: isReturning ? 0.72 : 0.95,
+          dashArray: isReturning ? '4, 8' : isStrike ? '8, 6' : '6, 8',
+        }).addTo(layer);
+      }
+
+      if (isFighting) {
+        const fightDur = m.fightDurationMs ?? 10_000;
+        const remainingSec = Math.max(
+          0,
+          Math.ceil((fightDur - (Date.now() - (m.fightStartTime ?? Date.now()))) / 1000)
+        );
+        const unitCount = m.units.reduce((s, u) => s + u.count, 0);
+        targetMarker = L.marker([m.targetLat, m.targetLng], {
+          icon: createBattleFightIcon(remainingSec, unitCount),
+          zIndexOffset: 1300,
+        }).addTo(layer);
+      } else if (isCompleted) {
+        // Only non-strike deploy missions keep a quiet outpost pin (no lingering line/explosion)
+        targetMarker = L.marker([m.targetLat, m.targetLng], {
+          icon: createDeployedOutpostIcon(m.units[0]?.name || 'Garrison'),
+          zIndexOffset: 800,
+        }).addTo(layer);
       } else {
-        // Target crosshair pin
         const targetHtml = `
-          <div class="relative w-8 h-8 flex items-center justify-center pointer-events-none">
-            <div class="w-4 h-4 rounded-full border-2 ${isStrike ? 'border-red-500' : 'border-white'} animate-ping [animation-duration:1.5s]"></div>
-            <div class="w-2 h-2 rounded-full ${isStrike ? 'bg-red-500' : 'bg-white'}"></div>
+          <div class="relative w-7 h-7 flex items-center justify-center pointer-events-none">
+            <div class="w-4 h-4 rounded-full border-2 opacity-85" style="border-color:${lineStyle.color};"></div>
+            <div class="w-2 h-2 rounded-full" style="background:${lineStyle.color};"></div>
           </div>
         `;
-        L.marker([m.targetLat, m.targetLng], {
+        const markerLat = isReturning ? m.startLat : m.targetLat;
+        const markerLng = isReturning ? m.startLng : m.targetLng;
+        targetMarker = L.marker([markerLat, markerLng], {
           icon: L.divIcon({
             html: targetHtml,
             className: 'target-pin-icon',
-            iconSize: [32, 32],
-            iconAnchor: [16, 16],
+            iconSize: [28, 28],
+            iconAnchor: [14, 14],
           }),
           zIndexOffset: 700,
         }).addTo(layer);
 
-        // 3. Moving military unit marker (gradual live real-world movement)
-        const unitIcon = createTacticalUnitMapIcon(m);
-        const unitMarker = L.marker([m.currentLat, m.currentLng], {
-          icon: unitIcon,
+        unitMarker = L.marker([m.currentLat, m.currentLng], {
+          icon: createTacticalUnitMapIcon(m, lineStyle, true),
           zIndexOffset: 1100,
         }).addTo(layer);
 
-        unitMarker.on('click', () => {
+        unitMarker.on('click', (e: L.LeafletMouseEvent) => {
+          if (isPinpointActiveRef.current) {
+            L.DomEvent.stopPropagation(e);
+            pinCoordinateAtRef.current(e.latlng.lat, e.latlng.lng);
+            return;
+          }
           if (m.status === 'active') {
             handleHaltMission(m.id);
           } else if (m.status === 'halted') {
@@ -1014,31 +2111,336 @@ export default function App() {
           }
         });
       }
+
+      handles.set(m.id, {
+        glowLine,
+        coreLine,
+        targetMarker,
+        unitMarker,
+        status: m.status,
+        type: m.type,
+        isCompleted,
+        condition: currentCond,
+        lineColor: lineStyle.color,
+      });
     });
-  }, [activeMissions]);
+  }, [activeMissions, diplomacyState, selectedCountry.code]);
 
-  // Formatter for UTC time and date
-  const hours = String(currentUtc.getUTCHours()).padStart(2, '0');
-  const minutes = String(currentUtc.getUTCMinutes()).padStart(2, '0');
-  const seconds = String(currentUtc.getUTCSeconds()).padStart(2, '0');
-  const day = String(currentUtc.getUTCDate()).padStart(2, '0');
+  // Draw radar coverage domes for active military facilities built in Construct
+  useEffect(() => {
+    const layer = defenseLayerGroupRef.current;
+    if (!layer || !mapInstanceRef.current) return;
+    layer.clearLayers();
 
-  const monthNames = [
-    'JAN',
-    'FEB',
-    'MAR',
-    'APR',
-    'MAY',
-    'JUN',
-    'JUL',
-    'AUG',
-    'SEP',
-    'OCT',
-    'NOV',
-    'DEC',
-  ];
-  const month = monthNames[currentUtc.getUTCMonth()];
-  const year = currentUtc.getUTCFullYear();
+    placedStructures.forEach((s) => {
+      if (s.status === 'destroyed' || s.hp <= 0) return;
+
+      let radiusKm = 0;
+      let color = '#38bdf8';
+      let label = '';
+
+      if (s.blueprintId === 'mil-sam-battery') {
+        radiusKm = 500;
+        color = '#38bdf8';
+        label = 'SAM 500km Radar Dome';
+      } else if (s.blueprintId === 'mil-drone-hive') {
+        radiusKm = 350;
+        color = '#f59e0b';
+        label = 'Drone Hive 350km Interdiction';
+      } else if (s.blueprintId === 'mil-ballistic-silo') {
+        radiusKm = 120;
+        color = '#ef4444';
+        label = 'ICBM Auto-Counter Silo';
+      } else if (s.blueprintId === 'spe-orbital-silo') {
+        radiusKm = 600;
+        color = '#a855f7';
+        label = 'Orbital Defense Array';
+      }
+
+      if (radiusKm > 0) {
+        L.circle([s.lat, s.lng], {
+          radius: radiusKm * 1000,
+          color,
+          weight: 1.25,
+          opacity: 0.45,
+          dashArray: '6, 8',
+          fillColor: color,
+          fillOpacity: 0.06,
+          interactive: false,
+        })
+          .bindTooltip(label, { sticky: false })
+          .addTo(layer);
+      }
+    });
+  }, [placedStructures]);
+
+  // Active combat loop for constructed military facilities (SAM interceptors, Drone swarms, Orbital beams, ICBM retaliation)
+  useEffect(() => {
+    if (showSplash) return;
+
+    const showInterceptEffect = (
+      fromLat: number,
+      fromLng: number,
+      toLat: number,
+      toLng: number,
+      color: string,
+      destroyed: boolean
+    ) => {
+      const iLayer = interceptLayerGroupRef.current;
+      if (!iLayer) return;
+
+      const beam = L.polyline(
+        [
+          [fromLat, fromLng],
+          [toLat, toLng],
+        ],
+        {
+          color,
+          weight: 2.5,
+          opacity: 0.95,
+          dashArray: '4, 4',
+          interactive: false,
+        }
+      ).addTo(iLayer);
+
+      const blast = destroyed
+        ? L.marker([toLat, toLng], {
+            icon: createStrikeImpactIcon(),
+            zIndexOffset: 1350,
+            interactive: false,
+          }).addTo(iLayer)
+        : undefined;
+
+      const clearTimer = window.setTimeout(() => {
+        interceptTimersRef.current = interceptTimersRef.current.filter((id) => id !== clearTimer);
+        iLayer.removeLayer(beam);
+        if (blast) iLayer.removeLayer(blast);
+      }, destroyed ? 2400 : 1200);
+      interceptTimersRef.current.push(clearTimer);
+    };
+
+    const interval = setInterval(() => {
+      if (document.hidden) return;
+      const now = Date.now();
+      const structs = placedStructuresRef.current;
+      const missions = activeMissionsRef.current;
+      if (structs.length === 0) return;
+
+      const dip = diplomacyStateRef.current;
+      const playerCode = selectedCountryRef.current.code.toUpperCase();
+      const dmgMap: Record<string, number> = {};
+      let didUpdate = false;
+
+      for (const s of structs) {
+        if (s.status === 'destroyed' || s.hp <= 0) continue;
+        const ownerCode = s.ownerCountryCode.toUpperCase();
+        const lastFired = defenseCooldownsRef.current[s.id] || 0;
+
+        // 1) Patriot SAM Air-Defense Battery: intercepts passing hostile air & missile objects in 500 km radar
+        if (s.blueprintId === 'mil-sam-battery' && now - lastFired >= 7000) {
+          const target = missions.find((m) => {
+            if (m.status !== 'active' && m.status !== 'halted' && m.status !== 'fighting') return false;
+            const mCode = m.countryCode.toUpperCase();
+            if (mCode === ownerCode) return false;
+            if (ownerCode === playerCode && !dip.wars[mCode]) return false;
+            if (ownerCode !== playerCode && !(mCode === playerCode && dip.wars[ownerCode])) return false;
+            if (m.primaryCategory !== 'air' && m.primaryCategory !== 'missile') return false;
+            return calculateHaversineDistanceKm(s.lat, s.lng, m.currentLat, m.currentLng) <= 500;
+          });
+
+          if (target) {
+            defenseCooldownsRef.current[s.id] = now;
+            const dmg = 165 + Math.round(Math.random() * 60);
+            dmgMap[target.id] = (dmgMap[target.id] || 0) + dmg;
+            const curStr = target.strength ?? target.maxStrength ?? 500;
+            const remStr = Math.max(0, curStr - dmgMap[target.id]);
+            const destroyed = remStr <= 0;
+            didUpdate = true;
+
+            showInterceptEffect(s.lat, s.lng, target.currentLat, target.currentLng, '#38bdf8', destroyed);
+            setNotifications((n) => [
+              {
+                id: `sam-${now}-${s.id.slice(-4)}`,
+                category: 'military',
+                title: destroyed ? 'SAM INTERCEPT — TARGET DESTROYED' : 'SAM INTERCEPTOR FIRED',
+                summary: `${s.name} engaged ${target.countryCode} ${target.primaryCategory.toUpperCase()} inside 500km radar (-${dmg} STR).`,
+                detail: destroyed
+                  ? `Hostile ${target.primaryCategory} neutralized mid-flight before impact.`
+                  : `Target remaining strength: ${remStr}/${target.maxStrength ?? 500} (${computeConditionPercent(remStr, target.maxStrength ?? 500)}%).`,
+                timestamp: new Date().toISOString(),
+                timeAgo: 'Just now',
+                severity: destroyed ? 'success' : 'info',
+                source: 'AIR DEFENSE NETWORK',
+                isRead: false,
+              },
+              ...n.slice(0, 59),
+            ]);
+          }
+        }
+
+        // 2) Autonomous Drone Swarm Hive: intercepts ANY hostile unit within 350 km
+        if (s.blueprintId === 'mil-drone-hive' && now - lastFired >= 9000) {
+          const target = missions.find((m) => {
+            if (m.status !== 'active' && m.status !== 'halted' && m.status !== 'fighting') return false;
+            const mCode = m.countryCode.toUpperCase();
+            if (mCode === ownerCode) return false;
+            if (ownerCode === playerCode && !dip.wars[mCode]) return false;
+            if (ownerCode !== playerCode && !(mCode === playerCode && dip.wars[ownerCode])) return false;
+            return calculateHaversineDistanceKm(s.lat, s.lng, m.currentLat, m.currentLng) <= 350;
+          });
+
+          if (target) {
+            defenseCooldownsRef.current[s.id] = now;
+            const dmg = 110 + Math.round(Math.random() * 50);
+            dmgMap[target.id] = (dmgMap[target.id] || 0) + dmg;
+            const curStr = target.strength ?? target.maxStrength ?? 500;
+            const remStr = Math.max(0, curStr - dmgMap[target.id]);
+            const destroyed = remStr <= 0;
+            didUpdate = true;
+
+            showInterceptEffect(s.lat, s.lng, target.currentLat, target.currentLng, '#f59e0b', destroyed);
+            setNotifications((n) => [
+              {
+                id: `drone-${now}-${s.id.slice(-4)}`,
+                category: 'military',
+                title: destroyed ? 'DRONE SWARM KILL' : 'DRONE SWARM INTERDICTION',
+                summary: `${s.name} struck hostile ${target.primaryCategory.toUpperCase()} within 350km (-${dmg} STR).`,
+                detail: destroyed
+                  ? `Hostile unit destroyed by loitering munitions.`
+                  : `Target remaining strength: ${remStr}/${target.maxStrength ?? 500}.`,
+                timestamp: new Date().toISOString(),
+                timeAgo: 'Just now',
+                severity: destroyed ? 'success' : 'info',
+                source: 'DRONE COMMAND',
+                isRead: false,
+              },
+              ...n.slice(0, 59),
+            ]);
+          }
+        }
+
+        // 3) Orbital Defense & Strike Array: engages any hostile unit within 600 km
+        if (s.blueprintId === 'spe-orbital-silo' && now - lastFired >= 12000) {
+          const target = missions.find((m) => {
+            if (m.status !== 'active' && m.status !== 'halted' && m.status !== 'fighting') return false;
+            const mCode = m.countryCode.toUpperCase();
+            if (mCode === ownerCode) return false;
+            if (ownerCode === playerCode && !dip.wars[mCode]) return false;
+            if (ownerCode !== playerCode && !(mCode === playerCode && dip.wars[ownerCode])) return false;
+            return calculateHaversineDistanceKm(s.lat, s.lng, m.currentLat, m.currentLng) <= 600;
+          });
+
+          if (target) {
+            defenseCooldownsRef.current[s.id] = now;
+            const dmg = 210 + Math.round(Math.random() * 80);
+            dmgMap[target.id] = (dmgMap[target.id] || 0) + dmg;
+            const curStr = target.strength ?? target.maxStrength ?? 500;
+            const remStr = Math.max(0, curStr - dmgMap[target.id]);
+            const destroyed = remStr <= 0;
+            didUpdate = true;
+
+            showInterceptEffect(s.lat, s.lng, target.currentLat, target.currentLng, '#a855f7', destroyed);
+            setNotifications((n) => [
+              {
+                id: `orb-${now}-${s.id.slice(-4)}`,
+                category: 'military',
+                title: destroyed ? 'ORBITAL BEAM — TARGET NEUTRALIZED' : 'ORBITAL INTERCEPT BEAM',
+                summary: `${s.name} fired orbital counter-measure (-${dmg} STR).`,
+                detail: destroyed
+                  ? `Hostile sortie vaporized by kinetic array.`
+                  : `Target remaining strength: ${remStr}/${target.maxStrength ?? 500}.`,
+                timestamp: new Date().toISOString(),
+                timeAgo: 'Just now',
+                severity: destroyed ? 'success' : 'info',
+                source: 'ORBITAL DEFENSE',
+                isRead: false,
+              },
+              ...n.slice(0, 59),
+            ]);
+          }
+        }
+
+        // 4) Hardened ICBM Deterrence Silo: auto-launches hypersonic counter-strike against warring enemies
+        if (s.blueprintId === 'mil-ballistic-silo' && ownerCode === playerCode && now - lastFired >= 45000) {
+          const incomingEnemy = missions.find(
+            (m) =>
+              m.countryCode.toUpperCase() !== playerCode &&
+              dip.wars[m.countryCode.toUpperCase()] &&
+              m.type === 'strike' &&
+              m.status === 'active'
+          );
+          if (incomingEnemy) {
+            const enemyCode = incomingEnemy.countryCode.toUpperCase();
+            const enemyBase = allBasesRef.current.find(
+              (b) =>
+                b.countryCode.toUpperCase() === enemyCode &&
+                !getBaseIntegrity(b, baseIntegrityRef.current).destroyed
+            );
+            if (enemyBase) {
+              defenseCooldownsRef.current[s.id] = now;
+              const counterMission = createMission({
+                type: 'strike',
+                baseId: s.id,
+                baseName: s.name,
+                countryCode: playerCode,
+                units: [{ unitId: 'silo-icbm', name: 'Hypersonic ICBM', category: 'missile', count: 2 }],
+                primaryCategory: 'missile',
+                startLat: s.lat,
+                startLng: s.lng,
+                targetLat: enemyBase.lat,
+                targetLng: enemyBase.lng,
+                targetName: enemyBase.name,
+              });
+              const updated = [...activeMissionsRef.current, counterMission];
+              activeMissionsRef.current = updated;
+              saveActiveMissions(updated);
+              setActiveMissions(updated);
+
+              setNotifications((n) => [
+                {
+                  id: `icbm-auto-${now}-${s.id.slice(-4)}`,
+                  category: 'military',
+                  title: 'AUTO ICBM COUNTER-STRIKE LAUNCHED',
+                  summary: `${s.name} retaliated against ${enemyBase.name} (${enemyCode}).`,
+                  detail: `Hypersonic missile ETA ${formatDurationEta(counterMission.durationMs)} at 5x real-time speed.`,
+                  timestamp: new Date().toISOString(),
+                  timeAgo: 'Just now',
+                  severity: 'critical',
+                  source: 'DETERRENCE SILO',
+                  isRead: false,
+                },
+                ...n.slice(0, 59),
+              ]);
+            }
+          }
+        }
+      }
+
+      if (didUpdate) {
+        const nextMissions = activeMissionsRef.current
+          .map((m) => {
+            const dmg = dmgMap[m.id];
+            if (!dmg) return m;
+            const maxStr = m.maxStrength ?? 500;
+            const curStr = m.strength ?? maxStr;
+            const nextStr = Math.max(0, curStr - dmg);
+            if (nextStr <= 0) return null;
+            return {
+              ...m,
+              strength: nextStr,
+              maxStrength: maxStr,
+              condition: computeConditionPercent(nextStr, maxStr),
+            };
+          })
+          .filter((m): m is ActiveMission => m !== null);
+        activeMissionsRef.current = nextMissions;
+        saveActiveMissions(nextMissions);
+        setActiveMissions(nextMissions);
+      }
+    }, 1500);
+
+    return () => clearInterval(interval);
+  }, [showSplash]);
 
   const formattedMoney = new Intl.NumberFormat('en-US', {
     style: 'currency',
@@ -1056,6 +2458,16 @@ export default function App() {
         id="satellite-world-map"
         ref={mapContainerRef}
         className="absolute inset-0 w-full h-full z-0 cursor-grab active:cursor-grabbing"
+      />
+      {/* Shared transparent Three.js 3D WebGL overlay rendering real .glb models above polylines & below hitboxes/popups */}
+      <Map3DOverlay
+        map={mapInstance}
+        bases={allBases}
+        baseIntegrityMap={baseIntegrityMap}
+        activeMissions={activeMissions}
+        missionsRef={activeMissionsRef}
+        diplomacyState={diplomacyState}
+        playerCountryCode={selectedCountry.code}
       />
 
       {/* TOP LEFT CLUSTER: Flag + Money on top row; Floating Notification Bell Button directly below Flag */}
@@ -1168,44 +2580,8 @@ export default function App() {
         </div>
       </div>
 
-      {/* TOP MIDDLE / RIGHT ON MOBILE: Shorter Floating Tab for UTC Game Time */}
-      <header
-        id="game-time-floating-tab"
-        className="fixed top-2 right-2 sm:top-3.5 sm:left-1/2 sm:-translate-x-1/2 sm:right-auto z-50 flex items-center gap-1.5 sm:gap-2.5 px-2 py-1 sm:px-3.5 sm:py-1.5 bg-zinc-950/90 backdrop-blur-md border border-zinc-700/80 rounded-md sm:rounded-lg shadow-xl hover:border-cyan-500/40 transition-all"
-      >
-        <div
-          id="time-icon-container"
-          className="flex items-center justify-center w-5 h-5 sm:w-6 sm:h-6 rounded sm:rounded-md bg-cyan-500/15 text-cyan-400 shrink-0"
-        >
-          <Clock className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-        </div>
-
-        <div className="flex items-center gap-1.5 sm:gap-2">
-          {/* Pulsing indicator */}
-          <span className="relative flex h-1 w-1 sm:h-1.5 sm:w-1.5">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-1 w-1 sm:h-1.5 sm:w-1.5 bg-emerald-500"></span>
-          </span>
-
-          {/* Time & UTC Date in compact inline layout */}
-          <span
-            id="utc-clock-time"
-            className="text-xs sm:text-sm font-bold font-mono tracking-wider text-zinc-100 tabular-nums"
-          >
-            {hours}:{minutes}:{seconds}
-          </span>
-          <span className="hidden sm:inline text-zinc-600 text-xs font-mono">|</span>
-          <span
-            id="utc-clock-date"
-            className="hidden sm:inline text-[11px] font-mono text-cyan-300/80 tracking-wide tabular-nums uppercase"
-          >
-            {day} {month} {year} UTC
-          </span>
-          <span className="sm:hidden text-[9px] font-mono text-cyan-400/80 font-bold uppercase">
-            UTC
-          </span>
-        </div>
-      </header>
+      {/* Isolated UTC Clock Header (ticks without re-rendering App or map) */}
+      <UtcClockBadge />
 
       {/* Active Pinpoint status banner when compass coordinate pinning is engaged */}
       {isPinpointActive && (
@@ -1263,6 +2639,13 @@ export default function App() {
           <Cpu className="w-3 h-3 text-cyan-400 animate-pulse" />
           <span>AI MATRIX ACTIVE ({Object.keys(aiAgents).length} NATIONS)</span>
         </div>
+
+        <PWAInstallButton variant="compact" />
+      </div>
+
+      {/* MOBILE INSTALL BUTTON: Shown on small screens when app is installable and not yet installed */}
+      <div className="fixed top-11 right-2 z-40 md:hidden">
+        <PWAInstallButton variant="compact" />
       </div>
 
       {/* BOTTOM LEFT: Cities Button (Restricted: only player nation or occupied cities viewable) */}
@@ -1318,6 +2701,18 @@ export default function App() {
             - Hammer button is taller than the military button height (military is h-10/12/13, hammer is w-13 h-13 / w-16 h-16 / w-18 h-18)
         */}
         <div id="pinpoint-hammer-stack" className="flex flex-col items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Circular Diplomacy button with flag icon directly above Compass */}
+          <button
+            id="diplomacy-flag-btn"
+            type="button"
+            onClick={() => setIsDiplomacyOpen(true)}
+            title="Diplomacy: World Nations, Military Power, Relations & Profit"
+            aria-label="Diplomacy"
+            className="flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-full border bg-zinc-950/85 hover:bg-zinc-900 text-sky-400 border-zinc-700/80 hover:border-sky-400/70 hover:scale-105 shadow-xl backdrop-blur-md transition-all duration-200 cursor-pointer"
+          >
+            <Flag className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+          </button>
+
           {/* Universal Compass Pinpoint button directly above hammer */}
           <button
             id="compass-pinpoint-btn"
@@ -1365,25 +2760,90 @@ export default function App() {
         />
       )}
 
-      {/* STRATEGIC CITIES MODAL: Emerges when clicking CITIES button (Only your country or occupied cities viewable) */}
+      {/* STRATEGIC CITIES MODAL: Real map cities + state infrastructure stats */}
       {isCitiesModalOpen && (
         <CitiesModal
           userCountry={selectedCountry}
           occupiedCityIds={occupiedCityIds}
+          cities={knownCities}
+          placedStructures={placedStructures}
+          onCitiesLoaded={(incoming) => {
+            setKnownCities((prev) => {
+              const map = new Map<string, StrategicCity>();
+              for (const c of prev) map.set(c.id, c);
+              for (const c of incoming) map.set(c.id, c);
+              return Array.from(map.values());
+            });
+          }}
           onToggleOccupyCity={handleToggleOccupyCity}
+          onBuildAtCoord={(lat, lng, label) => {
+            setInitialBuildCoord({ lat, lng, label });
+            setIsConstructOpen(true);
+          }}
+          onRepairStructure={(structureId, cost) => {
+            handleDeductMoney(cost);
+            setPlacedStructures((prev) => {
+              const next = repairStructureInList(prev, structureId);
+              savePlacedStructures(next);
+              return next;
+            });
+            handleAddNotification('Facility Repaired', 'Industrial structure restored to full integrity.');
+          }}
           onClose={() => setIsCitiesModalOpen(false)}
           onFlyToCity={handleFlyToCity}
           onShowComingSoon={showComingSoon}
         />
       )}
 
-      {/* FULL PAGE CONSTRUCT MODAL: Emerges when clicking Hammer button (Top notch "Construct" + left hamburger menu) */}
+      {/* FULL PAGE CONSTRUCT MODAL: Coordinate-based industry placement live on map */}
       {isConstructOpen && (
         <ConstructModal
           money={money}
+          userCountry={selectedCountry}
+          occupiedCityIds={occupiedCityIds}
+          cities={knownCities}
+          playerBaseCoords={allBases
+            .filter((b) => b.countryCode.toUpperCase() === selectedCountry.code.toUpperCase())
+            .map((b) => ({ lat: b.lat, lng: b.lng }))}
+          pinnedCoord={pinnedCoord}
+          initialBuildCoord={initialBuildCoord}
+          placedStructures={placedStructures}
           onDeductMoney={handleDeductMoney}
+          onStructureBuilt={(structure) => {
+            setPlacedStructures((prev) => {
+              const next = [structure, ...prev];
+              savePlacedStructures(next);
+              return next;
+            });
+            if (mapInstanceRef.current) {
+              mapInstanceRef.current.flyTo([structure.lat, structure.lng], 8, { duration: 1.2 });
+            }
+          }}
+          onRepairStructure={(structureId, cost) => {
+            handleDeductMoney(cost);
+            setPlacedStructures((prev) => {
+              const next = repairStructureInList(prev, structureId);
+              savePlacedStructures(next);
+              return next;
+            });
+          }}
+          onDemolishStructure={(structureId) => {
+            setPlacedStructures((prev) => {
+              const next = removeStructureFromList(prev, structureId);
+              savePlacedStructures(next);
+              return next;
+            });
+          }}
+          onFlyToCoord={(lat, lng, zoom) => {
+            if (mapInstanceRef.current) {
+              mapInstanceRef.current.flyTo([lat, lng], zoom || 8, { duration: 1.2 });
+            }
+          }}
           onAddNotification={handleAddNotification}
-          onClose={() => setIsConstructOpen(false)}
+          onClose={() => {
+            setIsConstructOpen(false);
+            setInitialBuildCoord(null);
+          }}
         />
       )}
 
@@ -1420,6 +2880,37 @@ export default function App() {
         />
       )}
 
+      {/* FULL PAGE DIPLOMACY MODAL: World countries tabular view */}
+      {isDiplomacyOpen && (
+        <DiplomacyModal
+          userCountry={selectedCountry}
+          money={money}
+          allBases={allBases}
+          aiAgents={aiAgents}
+          placedStructures={placedStructures}
+          occupiedCityIds={occupiedCityIds}
+          cities={knownCities}
+          diplomacyState={diplomacyState}
+          onUpdateDiplomacy={handleUpdateDiplomacy}
+          onDeductMoney={handleDeductMoney}
+          onRewardMoney={handleRewardMoney}
+          onFlyToLocation={(lat, lng, zoom) => {
+            if (mapInstanceRef.current) {
+              mapInstanceRef.current.flyTo([lat, lng], zoom || 5, { duration: 1.2 });
+            }
+          }}
+          onDeclareWarTriggered={(targetCode, targetName) => {
+            scheduleAiRetaliation(
+              targetCode,
+              `${targetName} responded to your formal declaration of war`,
+              3500
+            );
+          }}
+          onAddNotification={handleAddNotification}
+          onClose={() => setIsDiplomacyOpen(false)}
+        />
+      )}
+
       {/* FULL PAGE USER INFO MODAL: Emerges when user taps the country flag button */}
       {isUserInfoOpen && (
         <UserInfoModal
@@ -1439,23 +2930,46 @@ export default function App() {
           id="floating-operations-hud"
           className="fixed top-24 left-2.5 sm:left-4 z-40 w-72 sm:w-80 bg-zinc-950/90 backdrop-blur-md border border-zinc-700/90 rounded-xl p-3 shadow-2xl space-y-2.5 animate-in fade-in"
         >
-          <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
-            <div className="flex items-center gap-2">
-              <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-              <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-zinc-200">
-                Active Map Sorties ({activeMissions.filter((m) => m.status !== 'completed').length})
-              </span>
+          <div className="border-b border-zinc-800 pb-2 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
+                <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-zinc-200">
+                  Active Map Sorties ({activeMissions.filter((m) => m.status !== 'completed').length})
+                </span>
+              </div>
+              <span className="text-[9px] font-mono text-amber-300 font-bold">5x REAL-TIME</span>
             </div>
-            <span className="text-[9px] font-mono text-zinc-400">REAL-WORLD KM</span>
+            <div className="flex items-center gap-2.5 text-[9px] font-mono text-zinc-400">
+              <span className="flex items-center gap-1"><i className="w-2 h-0.5 bg-red-500 inline-block" />Enemy</span>
+              <span className="flex items-center gap-1"><i className="w-2 h-0.5 bg-blue-500 inline-block" />Strike</span>
+              <span className="flex items-center gap-1"><i className="w-2 h-0.5 bg-white inline-block" />Ally</span>
+              <span className="flex items-center gap-1"><i className="w-2 h-0.5 bg-emerald-500 inline-block" />Neutral</span>
+            </div>
           </div>
 
           <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
             {activeMissions
               .filter((m) => m.status !== 'completed')
               .map((m) => {
-                const isStrike = m.type === 'strike';
                 const isHalted = m.status === 'halted';
+                const isFighting = m.status === 'fighting';
+                const isReturning = m.status === 'returning';
                 const remainingKm = Math.round(m.totalDistanceKm * (1 - m.progress));
+                const style = getMissionLineColor(m, selectedCountry.code, diplomacyState);
+                const etaMs = isReturning
+                  ? (m.returnDurationMs ?? m.durationMs) * (1 - m.progress)
+                  : m.durationMs * (1 - m.progress);
+                const fightRemainingSec = isFighting
+                  ? Math.max(
+                      0,
+                      Math.ceil(
+                        ((m.fightDurationMs ?? 10_000) -
+                          (Date.now() - (m.fightStartTime ?? Date.now()))) /
+                          1000
+                      )
+                    )
+                  : 0;
 
                 return (
                   <div
@@ -1463,74 +2977,107 @@ export default function App() {
                     className={`p-2.5 rounded-lg border text-xs font-mono space-y-1.5 transition-all ${
                       isHalted
                         ? 'bg-amber-950/30 border-amber-500/50'
-                        : isStrike
-                        ? 'bg-red-950/30 border-red-500/50'
-                        : 'bg-zinc-900/90 border-zinc-700'
+                        : isFighting
+                        ? 'bg-orange-950/40 border-orange-500/70'
+                        : style.cardBorder
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span
                         className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${
-                          isStrike ? 'bg-red-600 text-white' : 'bg-zinc-200 text-zinc-950'
+                          isFighting ? 'bg-orange-500 text-zinc-950' : style.badgeBg
                         }`}
                       >
-                        {isStrike ? 'STRIKE' : 'DEPLOY'}
+                        {isReturning ? 'RTB' : isFighting ? 'FIGHTING' : style.label}
                       </span>
-                      <span className="text-[10px] text-zinc-300 font-bold truncate max-w-[130px]">
-                        {m.targetName || 'Target Sector'}
+                      <span className="text-[10px] text-zinc-300 font-bold truncate max-w-[125px]">
+                        {isReturning ? `→ ${m.baseName}` : m.targetName || 'Target Sector'}
                       </span>
                       <span
                         className={`text-[9px] font-bold uppercase ${
-                          isHalted ? 'text-amber-400 animate-pulse' : 'text-emerald-400'
+                          isHalted
+                            ? 'text-amber-400 animate-pulse'
+                            : isFighting
+                            ? 'text-orange-300 animate-pulse'
+                            : 'text-emerald-400'
                         }`}
                       >
-                        {isHalted ? 'HALTED' : `${m.cruisingSpeedKmH} km/h`}
+                        {isHalted
+                          ? 'HALTED'
+                          : isFighting
+                          ? `${fightRemainingSec}s LEFT`
+                          : `ETA ${formatDurationEta(etaMs)}`}
                       </span>
                     </div>
 
                     <div className="flex items-center justify-between text-[10px] text-zinc-400">
-                      <span>Rem: <strong className="text-emerald-400">{remainingKm.toLocaleString()} km</strong></span>
-                      <span>Pos: [{m.currentLat.toFixed(1)}, {m.currentLng.toFixed(1)}]</span>
+                      <span>
+                        {isFighting ? (
+                          <strong className="text-orange-300">Combat engaged</strong>
+                        ) : (
+                          <>
+                            <strong className="text-zinc-200">{remainingKm.toLocaleString()} km</strong> • {m.cruisingSpeedKmH} km/h
+                          </>
+                        )}
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          (m.condition ?? 100) >= 70
+                            ? 'text-emerald-400'
+                            : (m.condition ?? 100) >= 35
+                            ? 'text-amber-400'
+                            : 'text-red-400'
+                        }`}
+                      >
+                        {m.condition ?? 100}% • {m.strength ?? m.maxStrength ?? 500} STR
+                      </span>
                     </div>
 
                     {/* Progress track */}
                     <div className="w-full bg-zinc-800 rounded-full h-1 overflow-hidden">
                       <div
-                        className={`h-full transition-all duration-300 ${
-                          isHalted ? 'bg-amber-400' : isStrike ? 'bg-red-500' : 'bg-white'
-                        }`}
-                        style={{ width: `${Math.round(m.progress * 100)}%` }}
+                        className="h-full transition-all duration-300"
+                        style={{
+                          width: `${Math.round(m.progress * 100)}%`,
+                          backgroundColor: isHalted
+                            ? '#fbbf24'
+                            : isFighting
+                            ? '#fb923c'
+                            : style.color,
+                        }}
                       />
                     </div>
 
                     {/* Quick Halt / Resume / Recall buttons */}
-                    <div className="flex items-center justify-end gap-1.5 pt-1">
-                      {isHalted ? (
-                        <button
-                          onClick={() => handleResumeMission(m.id)}
-                          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                        >
-                          <Play className="w-2.5 h-2.5" />
-                          <span>Resume</span>
-                        </button>
-                      ) : (
-                        <button
-                          onClick={() => handleHaltMission(m.id)}
-                          className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                        >
-                          <Pause className="w-2.5 h-2.5" />
-                          <span>Halt Unit</span>
-                        </button>
-                      )}
+                    {!isFighting && !isReturning && (
+                      <div className="flex items-center justify-end gap-1.5 pt-1">
+                        {isHalted ? (
+                          <button
+                            onClick={() => handleResumeMission(m.id)}
+                            className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Play className="w-2.5 h-2.5" />
+                            <span>Resume</span>
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handleHaltMission(m.id)}
+                            className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Pause className="w-2.5 h-2.5" />
+                            <span>Halt Unit</span>
+                          </button>
+                        )}
 
-                      <button
-                        onClick={() => handleAbortMission(m.id)}
-                        className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[10px] flex items-center gap-1 cursor-pointer"
-                      >
-                        <RotateCcw className="w-2.5 h-2.5" />
-                        <span>Recall</span>
-                      </button>
-                    </div>
+                        <button
+                          onClick={() => handleAbortMission(m.id)}
+                          className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[10px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          <span>Recall</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1541,26 +3088,41 @@ export default function App() {
       {/* FULL PAGE BASE MODAL: Emerges when a military base on map or command list is clicked */}
       {selectedBase && (
         <BaseModal
+          key={`${selectedBase.id}-${initialBaseTargetCoord?.lat ?? ''}-${initialBaseTargetCoord?.lng ?? ''}`}
           base={selectedBase}
-          allBases={getAllMilitaryBases()}
+          baseIntegrity={getBaseIntegrity(selectedBase, baseIntegrityMap)}
+          allBases={allBases}
           userCountry={selectedCountry}
           pinnedCoord={pinnedCoord}
+          initialTargetCoord={initialBaseTargetCoord}
+          placedStructures={placedStructures}
           activeMissions={activeMissions}
           onLaunchMission={handleLaunchMission}
           onHaltMission={handleHaltMission}
           onResumeMission={handleResumeMission}
           onAbortMission={handleAbortMission}
           onTargetForeignBase={(foreignBase) => {
-            const playerBase = getAllMilitaryBases().find(
+            const playerBase = allBases.find(
               (b) => b.countryCode.toUpperCase() === selectedCountry.code.toUpperCase()
             );
+            setInitialBaseTargetCoord({
+              lat: foreignBase.lat,
+              lng: foreignBase.lng,
+              name: foreignBase.name,
+            });
             if (playerBase) {
               setSelectedBase(playerBase);
             }
           }}
-          onClose={() => setSelectedBase(null)}
+          onClose={() => {
+            setSelectedBase(null);
+            setInitialBaseTargetCoord(null);
+          }}
           onShowComingSoon={showComingSoon}
-          onBaseUpdated={(updated) => setSelectedBase(updated)}
+          onBaseUpdated={(updated) => {
+            setSelectedBase(updated);
+            setBasesVersion((v) => v + 1);
+          }}
           onAddNotification={(title, msg) => {
             setNotifications((n) => [
               {
@@ -1575,12 +3137,36 @@ export default function App() {
                 source: 'BASE COMMAND',
                 isRead: false,
               },
-              ...n,
+              ...n.slice(0, 59),
             ]);
           }}
-          onRewardMoney={(amt) => setMoney((m) => m + amt)}
+          onRewardMoney={(amt) =>
+            setMoney((m) => {
+              const next = m + amt;
+              localStorage.setItem('base_warfare_treasury', String(next));
+              return next;
+            })
+          }
         />
       )}
+
+      {/* First-Time Resource Downloader & Delta Update Popup */}
+      {!showSplash && showUpdateModal && updateCheckResult && (
+        <ResourceUpdateModal
+          checkResult={updateCheckResult}
+          onDismiss={() => {
+            updateCheckDismissedRef.current = true;
+            setShowUpdateModal(false);
+          }}
+          onComplete={() => {
+            setShowUpdateModal(false);
+            setUpdateCheckResult(null);
+          }}
+        />
+      )}
+
+      {/* Offline status indicator & app update prompt */}
+      <OfflineIndicator />
 
       {/* 5-SECOND HEAVY GRAPHICS SPLASH SCREEN WITH MOVING MILITARY & ECONOMIC VALUE ANIMATIONS */}
       {showSplash && (

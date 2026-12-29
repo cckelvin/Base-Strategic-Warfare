@@ -1,0 +1,108 @@
+{
+  "manifestVersion": 1,
+  "gameVersion": "1.0.0",
+  "releaseNotes": "Initial offline game resource package with world satellite maps, country flags, unit visuals, and core interface assets.",
+  "packs": [
+    {
+      "id": "core-icons-and-splash",
+      "name": "Core Interface & Splash Screen",
+      "description": "Game icons, splash artwork, and offline app shell assets.",
+      "category": "core",
+      "version": "1.0.0",
+      "cacheName": "base-warfare-app-shell-v1",
+      "sizeBytes": 294534,
+      "items": [
+        { "id": "splash-image", "url": "/1790089900467.png", "sizeBytes": 286574, "mode": "same-origin" },
+        { "id": "app-icon-svg", "url": "/icon.svg", "sizeBytes": 2406, "mode": "same-origin" },
+        { "id": "apple-touch-icon", "url": "/apple-touch-icon.png", "sizeBytes": 562, "mode": "same-origin" },
+        { "id": "pwa-192", "url": "/pwa-192x192.png", "sizeBytes": 592, "mode": "same-origin" },
+        { "id": "pwa-512", "url": "/pwa-512x512.png", "sizeBytes": 2200, "mode": "same-origin" },
+        { "id": "pwa-maskable-512", "url": "/pwa-maskable-512x512.png", "sizeBytes": 2200, "mode": "same-origin" }
+      ]
+    },
+    {
+      "id": "unit-pack-air-and-drones",
+      "name": "Air Force & Strike Drones Pack",
+      "description": "High-resolution visuals for fighter jets, bombers, and unmanned strike drones.",
+      "category": "units",
+      "version": "1.0.0",
+      "cacheName": "unsplash-unit-images",
+      "sizeBytes": 315000,
+      "items": [
+        { "id": "unit-air-1", "url": "https://images.unsplash.com/photo-1508614589041-895b88991e3e?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-air-2", "url": "https://images.unsplash.com/photo-1517976487507-5b3b4a450710?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-air-3", "url": "https://images.unsplash.com/photo-1579829366248-204fe8413f31?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" }
+      ]
+    },
+    {
+      "id": "unit-pack-ground-naval-missiles",
+      "name": "Armor, Naval & Missile Arsenal Pack",
+      "description": "Visual assets for ground vehicles, naval fleets, radar systems, and missile batteries.",
+      "category": "units",
+      "version": "1.0.0",
+      "cacheName": "unsplash-unit-images",
+      "sizeBytes": 735000,
+      "items": [
+        { "id": "unit-arsenal-1", "url": "https://images.unsplash.com/photo-1509440159596-0249088772ff?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-arsenal-2", "url": "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-arsenal-3", "url": "https://images.unsplash.com/photo-1519074069444-1ba4ea16e6a1?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-arsenal-4", "url": "https://images.unsplash.com/photo-1540959733332-eab4deabeeaf?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-arsenal-5", "url": "https://images.unsplash.com/photo-1544620347-c4fd4a3d5957?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-arsenal-6", "url": "https://images.unsplash.com/photo-1559628233-eb1b1a45564b?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" },
+        { "id": "unit-arsenal-7", "url": "https://images.unsplash.com/photo-1568605117036-5fe5e7bab0b7?w=800&auto=format&fit=crop&q=80", "sizeBytes": 105000, "mode": "no-cors" }
+      ]
+    },
+    {
+      "id": "sovereign-flags-pack",
+      "name": "Sovereign Nation Flags Pack",
+      "description": "All country and command flags cached locally for instant offline rendering.",
+      "category": "flags",
+      "version": "1.0.0",
+      "cacheName": "flagcdn-flags",
+      "sizeBytes": 160000,
+      "dynamicSource": "countries-flags"
+    },
+    {
+      "id": "world-map-satellite-z0-z2",
+      "name": "Global Satellite Map (Overview z0–z2)",
+      "description": "Full planet satellite imagery for instant offline globe navigation.",
+      "category": "maps",
+      "version": "1.0.0",
+      "cacheName": "esri-satellite-tiles",
+      "sizeBytes": 588000,
+      "tileSpec": {
+        "layer": "satellite",
+        "minZoom": 0,
+        "maxZoom": 2
+      }
+    },
+    {
+      "id": "world-map-satellite-z3",
+      "name": "Global Satellite Map (Tactical z3)",
+      "description": "Higher-detail regional satellite tiles covering the entire globe offline.",
+      "category": "maps",
+      "version": "1.0.0",
+      "cacheName": "esri-satellite-tiles",
+      "sizeBytes": 1792000,
+      "tileSpec": {
+        "layer": "satellite",
+        "minZoom": 3,
+        "maxZoom": 3
+      }
+    },
+    {
+      "id": "world-map-borders-z0-z3",
+      "name": "World Borders & Place Labels (z0–z3)",
+      "description": "National borders, capitals, and geographic labels cached for offline play.",
+      "category": "maps",
+      "version": "1.0.0",
+      "cacheName": "esri-reference-tiles",
+      "sizeBytes": 935000,
+      "tileSpec": {
+        "layer": "reference",
+        "minZoom": 0,
+        "maxZoom": 3
+      }
+    }
+  ]
+}

@@ -8,7 +8,11 @@ import { ActiveMission } from './missionService';
 /**
  * Creates custom HTML / SVG DivIcon for an en-route military unit on the Leaflet map.
  */
-export function createTacticalUnitMapIcon(mission: ActiveMission): L.DivIcon {
+export function createTacticalUnitMapIcon(
+  mission: ActiveMission,
+  lineStyle?: { color: string; label: string; badgeBg: string; dotColor: string },
+  use3DModel = false
+): L.DivIcon {
   const { primaryCategory, headingDeg, type, status, cruisingSpeedKmH } = mission;
   const isAttack = type === 'strike';
   const isHalted = status === 'halted';
@@ -39,7 +43,7 @@ export function createTacticalUnitMapIcon(mission: ActiveMission): L.DivIcon {
         </div>
 
         <!-- Aerodynamic missile fuselage -->
-        <svg viewBox="0 0 40 80" class="w-7 h-14 drop-shadow-[0_4px_10px_rgba(0,0,0,0.9)]">
+        <svg viewBox="0 0 40 80" class="w-7 h-14">
           <!-- Rocket Body -->
           <path d="M 20 2 C 22 10, 24 22, 24 55 L 16 55 C 16 22, 18 10, 20 2 Z" fill="#e2e8f0" stroke="#0f172a" stroke-width="1.5" />
           <!-- Nose cone warhead (Crimson for Strike) -->
@@ -64,12 +68,12 @@ export function createTacticalUnitMapIcon(mission: ActiveMission): L.DivIcon {
       <div class="relative w-full h-full flex items-center justify-center">
         <!-- Twin supersonic engine jet exhaust -->
         <div class="absolute -bottom-2 left-1/2 -translate-x-1/2 flex items-center justify-center gap-2 pointer-events-none">
-          <div class="w-1.5 h-4 bg-gradient-to-b from-cyan-300 via-sky-400 to-transparent rounded-full shadow-[0_0_8px_#38bdf8] animate-pulse"></div>
-          <div class="w-1.5 h-4 bg-gradient-to-b from-cyan-300 via-sky-400 to-transparent rounded-full shadow-[0_0_8px_#38bdf8] animate-pulse"></div>
+          <div class="w-1.5 h-4 bg-gradient-to-b from-cyan-300 via-sky-400 to-transparent rounded-full opacity-90"></div>
+          <div class="w-1.5 h-4 bg-gradient-to-b from-cyan-300 via-sky-400 to-transparent rounded-full opacity-90"></div>
         </div>
 
         <!-- Fighter Jet Satellite Silhouette -->
-        <svg viewBox="0 0 60 70" class="w-11 h-13 drop-shadow-[0_4px_12px_rgba(0,0,0,0.85)]">
+        <svg viewBox="0 0 60 70" class="w-11 h-13">
           <!-- Stealth fuselage & delta wings -->
           <path d="M 30 3 L 34 16 L 56 46 L 50 49 L 36 42 L 36 58 L 44 64 L 40 66 L 30 62 L 20 66 L 16 64 L 24 58 L 24 42 L 10 49 L 4 46 L 26 16 Z"
                 fill="#334155" stroke="#0f172a" stroke-width="1.5" />
@@ -89,7 +93,7 @@ export function createTacticalUnitMapIcon(mission: ActiveMission): L.DivIcon {
     unitSvg = `
       <div class="relative w-full h-full flex items-center justify-center">
         <!-- MBT Tank SVG -->
-        <svg viewBox="0 0 50 64" class="w-10 h-13 drop-shadow-[0_4px_10px_rgba(0,0,0,0.85)]">
+        <svg viewBox="0 0 50 64" class="w-10 h-13">
           <!-- Left Track -->
           <rect x="5" y="8" width="8" height="48" rx="3" fill="#1e293b" stroke="#0f172a" stroke-width="1" />
           <line x1="5" y1="18" x2="13" y2="18" stroke="#475569" stroke-width="1" />
@@ -127,7 +131,7 @@ export function createTacticalUnitMapIcon(mission: ActiveMission): L.DivIcon {
     unitSvg = `
       <div class="relative w-full h-full flex items-center justify-center">
         <!-- APC / Squad Armored Transport -->
-        <svg viewBox="0 0 44 56" class="w-9 h-11 drop-shadow-[0_4px_10px_rgba(0,0,0,0.85)]">
+        <svg viewBox="0 0 44 56" class="w-9 h-11">
           <!-- Wheels -->
           <rect x="3" y="10" width="6" height="10" rx="2" fill="#0f172a" />
           <rect x="35" y="10" width="6" height="10" rx="2" fill="#0f172a" />
@@ -146,31 +150,75 @@ export function createTacticalUnitMapIcon(mission: ActiveMission): L.DivIcon {
     `;
   }
 
-  // Tactical badge ring showing action & status
-  const badgeColor = isHalted
-    ? 'border-amber-400 bg-amber-950/80 text-amber-300'
+  // Tactical badge ring showing diplomatic color & status
+  const isReturning = status === 'returning';
+  const badgeStyleAttr = isHalted
+    ? 'border-color:#fbbf24;background:rgba(69,26,3,0.92);color:#fde68a;'
+    : lineStyle
+    ? `border-color:${lineStyle.color};background:rgba(9,9,11,0.92);color:${lineStyle.color};`
+    : isReturning
+    ? 'border-color:#ffffff;background:rgba(9,9,11,0.92);color:#ffffff;'
     : isAttack
-    ? 'border-red-500 bg-red-950/80 text-red-200'
-    : 'border-white bg-zinc-900/90 text-white';
+    ? 'border-color:#3b82f6;background:rgba(23,37,84,0.92);color:#bfdbfe;'
+    : 'border-color:#ffffff;background:rgba(9,9,11,0.92);color:#ffffff;';
 
-  const totalUnitsCount = mission.units.reduce((acc, u) => acc + u.count, 0);
+  const dotStyleColor = isHalted
+    ? '#fbbf24'
+    : lineStyle
+    ? lineStyle.color
+    : isReturning
+    ? '#ffffff'
+    : isAttack
+    ? '#3b82f6'
+    : '#ffffff';
+
+  const statusTag = isHalted
+    ? 'HALT'
+    : isReturning
+    ? 'RTB'
+    : lineStyle?.label === 'ENEMY'
+    ? 'ENEMY'
+    : lineStyle?.label === 'NEUTRAL'
+    ? 'NEUT'
+    : lineStyle?.label === 'ALLY'
+    ? 'ALLY'
+    : isAttack
+    ? 'STRIKE'
+    : 'DEP';
+
+  const displayedUnits =
+    isReturning && mission.returningUnits ? mission.returningUnits : mission.units;
+  const totalUnitsCount = displayedUnits.reduce((acc, u) => acc + u.count, 0);
+  const maxStr = mission.maxStrength ?? 500;
+  const curStr = mission.strength ?? maxStr;
+  const condPct = Math.max(0, Math.min(100, mission.condition ?? Math.round((curStr / Math.max(1, maxStr)) * 100)));
+  const condColor = condPct > 60 ? '#10b981' : condPct > 30 ? '#f59e0b' : '#ef4444';
+
+  const bodyHtml = use3DModel
+    ? `<div class="unit-rotator w-full h-full" style="transform: rotate(${headingDeg}deg);"></div>`
+    : `<div class="unit-rotator w-full h-full flex items-center justify-center" style="transform: rotate(${headingDeg}deg);">${unitSvg}</div>`;
 
   const html = `
-    <div class="relative group cursor-pointer" style="width: ${iconWidth}px; height: ${iconHeight}px;">
-      <!-- Rotated Vehicle / Unit Container facing direction of travel (headingDeg) -->
-      <div class="w-full h-full flex items-center justify-center transition-transform duration-300" style="transform: rotate(${headingDeg}deg);">
-        ${unitSvg}
-      </div>
+    <div class="relative group cursor-pointer" style="width: ${iconWidth}px; height: ${iconHeight}px; will-change: transform;">
+      <!-- Rotated Vehicle / Unit Container (transparent hitbox when 3D .glb model is active) -->
+      ${bodyHtml}
 
       <!-- Tactical Status Tag (Always upright) -->
-      <div class="absolute -top-3.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold whitespace-nowrap shadow-lg flex items-center gap-1 ${badgeColor}">
-        ${isHalted ? '<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>HALTED' : isAttack ? '<span class="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping"></span>ATK' : '<span class="w-1.5 h-1.5 rounded-full bg-white"></span>DEP'}
-        <span>${totalUnitsCount}x</span>
+      <div class="absolute -top-4 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold whitespace-nowrap flex items-center gap-1" style="${badgeStyleAttr}">
+        <span style="width:6px;height:6px;border-radius:9999px;background:${dotStyleColor};display:inline-block;"></span>
+        <span>${statusTag}</span>
+        <span style="color:#e4e4e7;">${totalUnitsCount}x</span>
+        <span style="color:${condColor};">${condPct}%</span>
       </div>
 
-      <!-- Subtitle speed tag -->
-      <div class="absolute -bottom-3 left-1/2 -translate-x-1/2 px-1 py-0.2 rounded bg-black/80 border border-zinc-700 text-[8px] font-mono text-zinc-300 whitespace-nowrap pointer-events-none">
-        ${cruisingSpeedKmH} km/h
+      <!-- Condition Bar & Speed/Strength Tag -->
+      <div class="absolute -bottom-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-0.5 pointer-events-none">
+        <div style="width:36px;height:3px;border-radius:2px;background:#27272a;overflow:hidden;border:0.5px solid #09090b;">
+          <div style="width:${condPct}%;height:100%;background:${condColor};"></div>
+        </div>
+        <div class="px-1 py-0.2 rounded bg-black/85 border border-zinc-700 text-[8px] font-mono text-zinc-300 whitespace-nowrap">
+          ${cruisingSpeedKmH} km/h (5x) • ${curStr}
+        </div>
       </div>
     </div>
   `;
@@ -180,6 +228,47 @@ export function createTacticalUnitMapIcon(mission: ActiveMission): L.DivIcon {
     className: 'military-tactical-unit-icon',
     iconSize: [iconWidth, iconHeight],
     iconAnchor: [iconWidth / 2, iconHeight / 2],
+  });
+}
+
+/**
+ * Creates a live ~10-second battle / combat animation marker at the strike coordinate.
+ * Updates its countdown text directly via `.fight-timer` without rebuilding the marker.
+ */
+export function createBattleFightIcon(remainingSec: number, unitCount: number): L.DivIcon {
+  const html = `
+    <div class="relative w-24 h-24 flex items-center justify-center pointer-events-none">
+      <!-- Expanding shockwave ring -->
+      <div class="absolute inset-2 rounded-full border-2 border-red-500/80 bg-red-600/20 animate-ping [animation-duration:1.1s]"></div>
+      <!-- Secondary amber blast ring -->
+      <div class="absolute inset-5 rounded-full border-2 border-amber-400/90 bg-orange-500/25 animate-pulse [animation-duration:0.45s]"></div>
+      <!-- Core muzzle flashes / explosions -->
+      <div class="relative w-11 h-11 flex items-center justify-center">
+        <span class="absolute top-0 left-1 w-3.5 h-3.5 rounded-full bg-yellow-300 animate-ping [animation-duration:0.55s]"></span>
+        <span class="absolute bottom-1 right-0 w-3 h-3 rounded-full bg-orange-400 animate-ping [animation-duration:0.75s]"></span>
+        <span class="absolute top-2 right-1 w-2.5 h-2.5 rounded-full bg-white animate-ping [animation-duration:0.45s]"></span>
+        <svg viewBox="0 0 36 36" class="w-9 h-9 relative z-10 animate-pulse [animation-duration:0.4s]">
+          <polygon points="18,1 22,12 34,9 25,18 35,27 22,24 18,35 14,24 1,27 11,18 2,9 14,12" fill="#f97316" stroke="#fef08a" stroke-width="1.5"/>
+          <circle cx="18" cy="18" r="5" fill="#fff"/>
+        </svg>
+      </div>
+      <!-- Upright Combat Countdown Badge -->
+      <div class="absolute -top-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded bg-red-950/95 border border-red-400 text-[9px] font-mono font-black text-amber-200 whitespace-nowrap flex items-center gap-1 shadow-lg">
+        <span>⚔️</span>
+        <span>FIGHT</span>
+        <span class="fight-timer text-white">${remainingSec}s</span>
+      </div>
+      <div class="absolute -bottom-1 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-zinc-950/90 border border-orange-500/60 text-[8px] font-mono font-bold text-orange-300 whitespace-nowrap">
+        ${unitCount}x ENGAGED
+      </div>
+    </div>
+  `;
+
+  return L.divIcon({
+    html,
+    className: 'battle-fight-marker',
+    iconSize: [96, 96],
+    iconAnchor: [48, 48],
   });
 }
 

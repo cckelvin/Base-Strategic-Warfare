@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import { CountryFlag, COUNTRIES } from './countries';
 import { COUNTRY_PROFILES } from './countryProfiles';
+import { OfflineManagerPanel } from './OfflineManagerPanel';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface UserInfoModalProps {
   country: CountryFlag;
@@ -279,6 +281,8 @@ export default function UserInfoModal({
               Reconfigure User & World ID
             </button>
           )}
+
+          <PWAInstallButton variant="full" />
         </div>
       </aside>
 
@@ -475,22 +479,7 @@ export default function UserInfoModal({
                   </button>
                 </div>
 
-                <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800 flex items-center justify-between">
-                  <div>
-                    <span className="text-sm font-mono font-bold text-zinc-200 block">
-                      Satellite Map Cache
-                    </span>
-                    <span className="text-xs font-mono text-zinc-500">
-                      Pre-fetch Esri world tiles to ensure instantaneous panning
-                    </span>
-                  </div>
-                  <button
-                    onClick={() => onShowComingSoon('Clear Local Tile Cache')}
-                    className="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs font-mono text-zinc-300 border border-zinc-700 cursor-pointer"
-                  >
-                    Flush Cache
-                  </button>
-                </div>
+                <OfflineManagerPanel />
 
                 <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800 flex items-center justify-between">
                   <div>

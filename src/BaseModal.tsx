@@ -51,12 +51,21 @@ import {
   calculateHaversineDistanceKm,
   getSquadronSpeedKmH,
 } from './missionService';
+import {
+  parseCoordinatePair,
+  parseSingleCoordinate,
+  formatDecimalToDMS,
+} from './coordinates';
+import type { PlacedStructure } from './structuresStore';
 
 interface BaseModalProps {
   base: MilitaryBase;
+  baseIntegrity?: { strength: number; maxStrength: number; condition: number };
   allBases?: MilitaryBase[];
   userCountry?: CountryFlag;
   pinnedCoord?: { lat: number; lng: number } | null;
+  initialTargetCoord?: { lat: number; lng: number; name?: string } | null;
+  placedStructures?: PlacedStructure[];
   activeMissions?: ActiveMission[];
   onLaunchMission?: (missionData: {
     type: MissionType;
@@ -106,9 +115,12 @@ interface BattleOutcome {
 
 export default function BaseModal({
   base,
+  baseIntegrity,
   allBases,
   userCountry,
   pinnedCoord,
+  initialTargetCoord,
+  placedStructures = [],
   activeMissions = [],
   onLaunchMission,
   onHaltMission,
@@ -172,15 +184,33 @@ export default function BaseModal({
       dms: `32°18'44.1"N 44°22'19.0"E`,
     };
 
-  // Planet Coordinates Input State
+  // Planet Coordinates Input State (supports DMS like 39°40'32.8"N  87°42'17.0"W & decimal)
+  const [targetCoordPairInput, setTargetCoordPairInput] = useState<string>(() => {
+    if (initialTargetCoord) {
+      return formatDecimalToDMS(initialTargetCoord.lat, initialTargetCoord.lng);
+    }
+    return selectedTargetBase ? formatDecimalToDMS(selectedTargetBase.lat, selectedTargetBase.lng) : '';
+  });
   const [targetLatInput, setTargetLatInput] = useState<string>(() =>
-    selectedTargetBase ? String(selectedTargetBase.lat) : '34.5000'
+    initialTargetCoord
+      ? String(initialTargetCoord.lat)
+      : selectedTargetBase
+      ? String(selectedTargetBase.lat)
+      : '34.5000'
   );
   const [targetLngInput, setTargetLngInput] = useState<string>(() =>
-    selectedTargetBase ? String(selectedTargetBase.lng) : '44.2000'
+    initialTargetCoord
+      ? String(initialTargetCoord.lng)
+      : selectedTargetBase
+      ? String(selectedTargetBase.lng)
+      : '44.2000'
   );
   const [targetNameInput, setTargetNameInput] = useState<string>(() =>
-    selectedTargetBase ? selectedTargetBase.name : 'Target Sector'
+    initialTargetCoord?.name
+      ? initialTargetCoord.name
+      : selectedTargetBase
+      ? selectedTargetBase.name
+      : 'Target Sector'
   );
 
   // Selected Squad
@@ -189,9 +219,19 @@ export default function BaseModal({
   const [battlePhaseIndex, setBattlePhaseIndex] = useState<number>(0);
   const [battleOutcome, setBattleOutcome] = useState<BattleOutcome | null>(null);
 
-  // Parse numerical coords
-  const parsedTargetLat = parseFloat(targetLatInput) || base.lat + 1.0;
-  const parsedTargetLng = parseFloat(targetLngInput) || base.lng + 1.0;
+  // Parse numerical coords (supports DMS single tokens or decimal)
+  const parsedPairFromBox = useMemo(() => parseCoordinatePair(targetCoordPairInput), [targetCoordPairInput]);
+  const parsedTargetLat =
+    parsedPairFromBox?.lat ?? parseSingleCoordinate(targetLatInput, 'lat') ?? base.lat + 1.0;
+  const parsedTargetLng =
+    parsedPairFromBox?.lng ?? parseSingleCoordinate(targetLngInput, 'lng') ?? base.lng + 1.0;
+
+  // Detect if target coordinate locks onto any constructed building/industry within 25km
+  const lockedStructure = useMemo(() => {
+    return placedStructures.find(
+      (s) => calculateHaversineDistanceKm(parsedTargetLat, parsedTargetLng, s.lat, s.lng) <= 25
+    );
+  }, [placedStructures, parsedTargetLat, parsedTargetLng]);
 
   // Real-world Haversine distance in km
   const realDistanceKm = useMemo(() => {
@@ -272,7 +312,19 @@ export default function BaseModal({
     if (target) {
       setTargetLatInput(String(target.lat));
       setTargetLngInput(String(target.lng));
+      setTargetCoordPairInput(formatDecimalToDMS(target.lat, target.lng));
       setTargetNameInput(target.name);
+    }
+  };
+
+  const handleApplyStructureTarget = (structureId: string) => {
+    const struct = placedStructures.find((s) => s.id === structureId);
+    if (struct) {
+      setTargetLatInput(String(struct.lat));
+      setTargetLngInput(String(struct.lng));
+      setTargetCoordPairInput(struct.dms);
+      setTargetNameInput(`${struct.name}${struct.cityName ? ` (${struct.cityName})` : ''}`);
+      setOperationMode('strike');
     }
   };
 
@@ -280,6 +332,7 @@ export default function BaseModal({
     if (pinnedCoord) {
       setTargetLatInput(String(pinnedCoord.lat));
       setTargetLngInput(String(pinnedCoord.lng));
+      setTargetCoordPairInput(formatDecimalToDMS(pinnedCoord.lat, pinnedCoord.lng));
       setTargetNameInput(`Pinned Coordinate (${pinnedCoord.lat.toFixed(4)}, ${pinnedCoord.lng.toFixed(4)})`);
     }
   };
@@ -438,14 +491,14 @@ export default function BaseModal({
 
     const isStrike = operationMode === 'strike';
     const actionLabel = isStrike ? 'STRIKE OPERATION' : 'FORWARD DEPLOYMENT';
-    const lineLabel = isStrike ? 'RED ATTACK VECTOR' : 'WHITE TRANSIT VECTOR';
+    const lineLabel = isStrike ? 'BLUE STRIKE VECTOR' : 'WHITE TRANSIT VECTOR';
 
     // Create log report
     const operationReport: BaseReport = {
       id: `rep-op-${Date.now()}`,
       timeAgo: 'Just now',
       type: isStrike ? 'urgent' : 'logistics',
-      text: `[${actionLabel} LAUNCHED] Destination: [${parsedTargetLat.toFixed(4)}, ${parsedTargetLng.toFixed(4)}] (${targetNameInput}). Real distance: ${realDistanceKm.toLocaleString()} km at ${squadCruisingSpeedKmH} km/h. Forces: ${totalStrikeUnitsCount} units (${squadPayload.length} types). Visualized via ${lineLabel}.`,
+      text: `[${actionLabel} LAUNCHED] Destination: [${parsedTargetLat.toFixed(4)}, ${parsedTargetLng.toFixed(4)}] (${targetNameInput}). Real distance: ${realDistanceKm.toLocaleString()} km at ${squadCruisingSpeedKmH} km/h (5x real-time). Forces: ${totalStrikeUnitsCount} units (${squadPayload.length} types). Visualized via ${lineLabel}.`,
     };
 
     syncBaseState(updatedUnits, operationReport);
@@ -527,10 +580,23 @@ export default function BaseModal({
           </div>
 
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 id="base-title-name" className="text-lg font-bold font-mono tracking-wide text-zinc-100">
                 {base.name}
               </h1>
+              {baseIntegrity && (
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                    baseIntegrity.condition > 60
+                      ? 'bg-emerald-950/80 text-emerald-300 border-emerald-600/60'
+                      : baseIntegrity.condition > 30
+                      ? 'bg-amber-950/80 text-amber-300 border-amber-600/60'
+                      : 'bg-red-950/80 text-red-300 border-red-600/60'
+                  }`}
+                >
+                  {baseIntegrity.condition}% • {baseIntegrity.strength}/{baseIntegrity.maxStrength} STR
+                </span>
+              )}
               <span
                 className={`px-2 py-0.5 rounded text-[10px] font-mono uppercase font-bold border ${
                   !isPlayerBase
@@ -814,6 +880,35 @@ export default function BaseModal({
                     )}
                   </div>
 
+                  {/* Combined DMS / Decimal Coordinate Paste Input */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <label className="text-[11px] font-mono text-zinc-300 font-semibold">
+                        Paste Exact Coordinates (DMS or Decimal)
+                      </label>
+                      {lockedStructure && (
+                        <span className="px-2 py-0.5 rounded bg-red-950/80 border border-red-500/60 text-red-300 text-[10px] font-mono font-bold">
+                          TARGET LOCK: {lockedStructure.name} ({Math.round((lockedStructure.hp / Math.max(1, lockedStructure.maxHp)) * 100)}% • {lockedStructure.hp}/{lockedStructure.maxHp} STR)
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={targetCoordPairInput}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setTargetCoordPairInput(val);
+                        const parsed = parseCoordinatePair(val);
+                        if (parsed) {
+                          setTargetLatInput(String(parsed.lat));
+                          setTargetLngInput(String(parsed.lng));
+                        }
+                      }}
+                      placeholder={`39°40'32.8"N  87°42'17.0"W  or  39.6758, -87.7047`}
+                      className="w-full bg-zinc-950 border border-red-500/40 rounded-lg px-3 py-2 text-xs sm:text-sm font-mono text-amber-200 placeholder-zinc-600 outline-none focus:border-red-500"
+                    />
+                  </div>
+
                   {/* Planetary Coordinates Input Fields */}
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     <div>
@@ -821,11 +916,13 @@ export default function BaseModal({
                         Target Latitude (°N/S)
                       </label>
                       <input
-                        type="number"
-                        step="0.0001"
+                        type="text"
                         value={targetLatInput}
-                        onChange={(e) => setTargetLatInput(e.target.value)}
-                        placeholder="e.g. 34.0522"
+                        onChange={(e) => {
+                          setTargetLatInput(e.target.value);
+                          setTargetCoordPairInput('');
+                        }}
+                        placeholder={`39°40'32.8"N or 39.6758`}
                         className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-xs font-mono text-white outline-none focus:border-red-500"
                       />
                     </div>
@@ -835,11 +932,13 @@ export default function BaseModal({
                         Target Longitude (°E/W)
                       </label>
                       <input
-                        type="number"
-                        step="0.0001"
+                        type="text"
                         value={targetLngInput}
-                        onChange={(e) => setTargetLngInput(e.target.value)}
-                        placeholder="e.g. -118.2437"
+                        onChange={(e) => {
+                          setTargetLngInput(e.target.value);
+                          setTargetCoordPairInput('');
+                        }}
+                        placeholder={`87°42'17.0"W or -87.7047`}
                         className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-xs font-mono text-white outline-none focus:border-red-500"
                       />
                     </div>
@@ -883,6 +982,23 @@ export default function BaseModal({
                         </option>
                       ))}
                     </select>
+
+                    {placedStructures.length > 0 && (
+                      <select
+                        defaultValue=""
+                        onChange={(e) => {
+                          if (e.target.value) handleApplyStructureTarget(e.target.value);
+                        }}
+                        className="bg-zinc-950 border border-amber-500/40 rounded px-2.5 py-1 text-xs font-mono text-amber-300 outline-none cursor-pointer"
+                      >
+                        <option value="">Target Built Industry / Building...</option>
+                        {placedStructures.map((st) => (
+                          <option key={st.id} value={st.id}>
+                            {st.name} [{Math.round((st.hp / Math.max(1, st.maxHp)) * 100)}% • {st.hp}/{st.maxHp} STR] — {st.dms}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
 
                   {/* Real-World Distance & Speed Telemetry Box */}
@@ -1158,7 +1274,7 @@ export default function BaseModal({
                         Active En-Route Missions & Live Fleet Control ({baseActiveMissions.length} Active)
                       </span>
                     </div>
-                    <span className="text-[10px] font-mono text-zinc-500">LIVE REAL-WORLD KM TELEMETRY</span>
+                    <span className="text-[10px] font-mono text-zinc-500">5x REAL-TIME KM TELEMETRY</span>
                   </div>
 
                   {baseActiveMissions.length === 0 ? (

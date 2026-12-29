@@ -2,11 +2,12 @@
   "id": "/",
   "name": "Base: Strategic Warfare",
   "short_name": "BaseWarfare",
-  "description": "Live satellite world map tactical military overview with real-time bases, intelligence, and theater command.",
+  "description": "Live satellite world map tactical military overview with real-time bases, intelligence, and offline theater command.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
+  "categories": ["games", "strategy"],
   "theme_color": "#09090b",
   "background_color": "#09090b",
   "icons": [

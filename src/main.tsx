@@ -4,15 +4,19 @@ import 'leaflet/dist/leaflet.css';
 import App from './App.tsx';
 import './index.css';
 import { registerSW } from 'virtual:pwa-register';
+import {
+  setSwOfflineReady,
+  setSwNeedRefresh,
+} from './offlineCache';
 
-// Register PWA service worker with auto-update & caching
-registerSW({
+// Register PWA service worker cleanly (resource downloads & delta updates are handled by ResourceUpdateModal)
+const updateSW = registerSW({
   immediate: true,
   onNeedRefresh() {
-    console.log('App update available');
+    setSwNeedRefresh(updateSW);
   },
   onOfflineReady() {
-    console.log('App is ready for offline strategic warfare');
+    setSwOfflineReady();
   },
 });
 

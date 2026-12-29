@@ -6,10 +6,15 @@ interface SplashScreenProps {
 
 const DROPBOX_SPLASH_URL =
   'https://www.dropbox.com/scl/fi/insbwhb4jrfbupauk50zt/1790089900467.png?rlkey=vdol8rxjxep1vwzjjnnbqhz0g&st=4gq71pfn&dl=1';
+const LOCAL_CACHED_SPLASH = '/1790089900467.png';
 
 export default function SplashScreen({ onComplete }: SplashScreenProps) {
   const [fading, setFading] = useState(false);
-  const [imgUrl, setImgUrl] = useState(DROPBOX_SPLASH_URL);
+  const [imgUrl, setImgUrl] = useState(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine
+      ? LOCAL_CACHED_SPLASH
+      : DROPBOX_SPLASH_URL
+  );
 
   const handleStart = () => {
     if (fading) return;
